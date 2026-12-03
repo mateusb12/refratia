@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { API_URL } from '../../shared/api'
 import type { SavedCase } from '../../shared/cases'
-import { isIntakePreview, type IntakeAnalysis, type IntakePreview } from '../../shared/contracts/patient-analysis'
+import { isIntakePreview, type ClaudeAnonymizationPreview, type IntakeAnalysis, type IntakePreview } from '../../shared/contracts/patient-analysis'
 import { type IntakeClassification } from './IntakeFileClassification'
 import {
   intakeFileCheckpointKey,
@@ -55,9 +55,13 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
   const [intakeMessage, setIntakeMessage] = useState('')
   const [extractionEngine, setExtractionEngine] = useState<ExtractionEngine>('ocr')
   const [claudeStatus, setClaudeStatus] = useState<ClaudeEngineStatus | null>(null)
-  // Identity typed by the operator: the anonymized documents do not carry it and it is never sent to Claude.
+  const [claudeAnonymizationPreview, setClaudeAnonymizationPreview] = useState<ClaudeAnonymizationPreview | null>(null)
+  // Identity pre-filled by the backend's local OCR of the original EyeSuite (locked until the operator unlocks it). Never sent to Claude.
   const [claudeIdentity, setClaudeIdentity] = useState({ fullName: '', birthDate: '' })
-  const claudeIdentityComplete = claudeIdentity.fullName.trim() !== '' && /^\d{4}-\d{2}-\d{2}$/.test(claudeIdentity.birthDate)
+  const [claudeIdentityLocked, setClaudeIdentityLocked] = useState(false)
+  const [claudeIdentityStatus, setClaudeIdentityStatus] = useState<'idle' | 'reading' | 'read' | 'failed'>('idle')
+  const claudeIdentityTyped = claudeIdentity.fullName.trim() !== '' || claudeIdentity.birthDate !== ''
+  const claudeIdentityComplete = !claudeIdentityTyped || (claudeIdentity.fullName.trim() !== '' && /^\d{4}-\d{2}-\d{2}$/.test(claudeIdentity.birthDate))
 
   useEffect(() => {
     if (!API_URL) return
@@ -73,8 +77,38 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
       }))
   }, [])
 
+  useEffect(() => {
+    if (extractionEngine === 'ocr') setClaudeAnonymizationPreview(null)
+  }, [extractionEngine])
+
   const intakeClassificationComplete = intakeFiles.length > 0 && Object.values(intakeClassifications)
     .filter((item) => item.examType && item.eye).length === intakeFiles.length
+
+  // String key: the server re-sends identical classifications after inspecting the PDFs; that must not restart the OCR.
+  const claudeIdentityClassifications = JSON.stringify(Object.values(intakeClassifications).filter((item) => item.examType && item.eye))
+  useEffect(() => {
+    if (extractionEngine !== 'claude' || !claudeStatus?.available || !intakeClassificationComplete || !API_URL) return
+    const controller = new AbortController()
+    const body = new FormData()
+    intakeFiles.forEach((file) => body.append('files', file))
+    body.append('engine', 'claude')
+    body.append('classifications', claudeIdentityClassifications)
+    setClaudeIdentityStatus('reading')
+    fetch(`${API_URL}/api/intakes/analyze?phase=identity`, { method: 'POST', body, signal: controller.signal })
+      .then(async (response) => {
+        const result = await response.json() as { fullName?: string; birthDate?: string; error?: string }
+        if (!response.ok || !result.fullName || !result.birthDate) throw new Error(result.error)
+        setClaudeIdentity({ fullName: result.fullName, birthDate: result.birthDate })
+        setClaudeIdentityLocked(true)
+        setClaudeIdentityStatus('read')
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return
+        setClaudeIdentityLocked(false)
+        setClaudeIdentityStatus('failed')
+      })
+    return () => controller.abort()
+  }, [extractionEngine, claudeStatus?.available, intakeFiles, claudeIdentityClassifications, intakeClassificationComplete])
 
   function goToIntakeStep(step: number) {
     setIntakeWorkflowStep(step)
@@ -207,7 +241,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     const controller = new AbortController()
     intakeAbortController.current = controller
     setIntakeBusy(true)
-    goToIntakeStep(4)
+    goToIntakeStep(extractionEngine === 'claude' ? 5 : 4)
     setIntakeLiveAnalysis(null)
     setIntakeCompletedFiles([])
     setIntakeElapsed(0)
@@ -258,7 +292,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
       return
     }
     if (extractionEngine === 'claude' && !claudeIdentityComplete) {
-      setIntakeMessage('Claude Vision: informe nome e data de nascimento do paciente (os documentos anonimizados não os contêm).')
+      setIntakeMessage('Claude Vision: preencha nome e data de nascimento juntos, ou deixe ambos vazios para leitura local do EyeSuite.')
       return
     }
 
@@ -274,6 +308,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     if (extractionEngine === 'claude') {
       body.append('patientName', claudeIdentity.fullName.trim())
       body.append('patientBirthDate', claudeIdentity.birthDate)
+      if (claudeAnonymizationPreview) body.append('anonymizationToken', claudeAnonymizationPreview.token)
     }
     body.append('classifications', JSON.stringify(Object.values(intakeClassifications).filter((item) => item.examType && item.eye)))
     body.append('processFiles', JSON.stringify(
@@ -282,6 +317,26 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
         .map((file) => intakeCheckpointStates[intakeFileCheckpointKey(file)]?.sha256)
         .filter((sha256): sha256 is string => Boolean(sha256)),
     ))
+
+    if (extractionEngine === 'claude' && !claudeAnonymizationPreview) {
+      setIntakeBusy(true)
+      goToIntakeStep(4)
+      try {
+        const response = await fetch(`${API_URL}/api/intakes/analyze?phase=anonymize&stream=1`, { method: 'POST', headers: { Accept: 'application/x-ndjson' }, body })
+        const result = await readAnalysisResponse(response) as ClaudeAnonymizationPreview | null
+        if (!result?.token || !Array.isArray(result.files)) throw new Error('Não foi possível gerar a conferência de anonimização.')
+        setClaudeAnonymizationPreview(result)
+        setIntakeProgress(100)
+        setIntakeProgressStage('anonymization_review')
+        setIntakeProgressMessage('Anonimização pronta para conferência')
+        setIntakeMessage('Confira todos os documentos anonimizados. O Claude Vision só será chamado após sua confirmação.')
+      } catch (error) {
+        setIntakeMessage(error instanceof Error ? error.message : 'Não foi possível anonimizar os documentos.')
+      } finally {
+        setIntakeBusy(false)
+      }
+      return
+    }
 
     await followAnalysis((signal) => fetch(`${API_URL}/api/intakes/analyze?stream=1${intakeForceReprocess ? '&force=1' : ''}`, {
       method: 'POST',
@@ -328,6 +383,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
   function replaceIntakeFiles(files: File[]) {
     if (files.length > 0) goToIntakeStep(2)
     setIntakeClassifications({})
+    setClaudeAnonymizationPreview(null)
     setIntakeFiles((current) => {
       const merged = [...current]
       files.forEach((file) => {
@@ -377,6 +433,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
         return {}
       })
       setIntakePreview(null)
+      setClaudeAnonymizationPreview(null)
     } catch (error) {
       setIntakeMessage(error instanceof Error ? error.message : 'Não foi possível salvar o caso.')
     } finally {
@@ -395,6 +452,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
         return {}
       })
       setIntakePreview(null)
+      setClaudeAnonymizationPreview(null)
       setIntakeMessage('Rascunho descartado do storage.')
     } else {
       setIntakeMessage('Não foi possível descartar o rascunho. Tente novamente.')
@@ -405,7 +463,11 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
   return {
     claudeIdentity,
     claudeIdentityComplete,
+    claudeIdentityLocked,
+    claudeIdentityStatus,
+    setClaudeIdentityLocked,
     claudeStatus,
+    claudeAnonymizationPreview,
     extractionEngine,
     setClaudeIdentity,
     setExtractionEngine,

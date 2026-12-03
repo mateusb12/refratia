@@ -1,10 +1,11 @@
 package intake
 
 // Claude Vision: an optional, alternative extraction engine. It reads only
-// anonymized PDFs released by frontend/scripts/anonymize_exams.py, asks Claude
+// anonymized PDFs produced by the local Go gate, asks Claude
 // for the spec fields the app can store, validates the answer and writes it
 // into the same analysis shape the OCR engine produces. Identity is never sent
-// to Claude: it is attached afterwards from the operator's local case context.
+// to Claude: it is attached afterwards, read by the local OCR from the original
+// EyeSuite document or, when given, typed by the operator.
 
 import (
 	"context"
@@ -24,6 +25,8 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 
+	"refratia/backend/src/features/examParsers/eyesuite"
+	"refratia/backend/src/features/examParsers/pentacam"
 	"refratia/backend/src/features/fileIdentification/extractionfields"
 	"refratia/backend/src/shared/parallelwork"
 	progress "refratia/backend/src/shared/progress"
@@ -63,10 +66,6 @@ type ClaudeVisionStatus struct {
 }
 
 func claudeVisionStatus() ClaudeVisionStatus {
-	approved, err := approvedAnonymizedFiles()
-	if err != nil || len(approved) == 0 {
-		return ClaudeVisionStatus{Reason: "nenhum documento anonimizado liberado encontrado em " + claudeApprovedDir() + " (rode frontend/scripts/anonymize_exams.py)"}
-	}
 	if path := os.Getenv("CLAUDE_VISION_FIXTURE"); path != "" {
 		if _, err := os.Stat(path); err != nil {
 			return ClaudeVisionStatus{Reason: "CLAUDE_VISION_FIXTURE aponta para um arquivo inexistente"}
@@ -138,7 +137,7 @@ func approvedAnonymizedFiles() (map[string]string, error) {
 	return out, nil
 }
 
-// LocalIdentity is the patient identity typed by the operator. It is attached
+// LocalIdentity is the patient identity optionally typed by the operator. It is attached
 // to the analysis after extraction and never sent to Claude.
 type LocalIdentity struct {
 	FullName  string
@@ -162,6 +161,42 @@ type claudeFileResult struct {
 	Device          *string             `json:"device"`
 	PrintedExamDate *string             `json:"printed_exam_date"`
 	Measurements    []claudeMeasurement `json:"measurements"`
+	Usage           anthropic.Usage     `json:"-"` // billing, not part of Claude's answer
+}
+
+// claudePricesPerMTok: USD per million tokens {input, output, cache read},
+// Anthropic first-party rates (claude-api skill table cached 2026-11-03). Cache
+// writes bill 1.25x input (5 min TTL). ponytail: hardcoded; update when prices change.
+var claudePricesPerMTok = map[string][3]float64{
+	"claude-sonnet-5-5": {2, 10, 0.10},
+	"claude-opus-5-5":   {4, 20, 0.20},
+	"claude-fable-5-2":  {8, 40, 0.20},
+	"claude-haiku-5-5":  {0.10, 0.50, 0.01},
+}
+
+// claudeUsageSummary totals the per-file usage and prices it. priced=false when
+// the model has no known price (tokens are still reported).
+func claudeUsageSummary(model, mode string, results []claudeFileResult) map[string]any {
+	var input, output, cacheWrite, cacheRead int64
+	for _, result := range results {
+		input += result.Usage.InputTokens
+		output += result.Usage.OutputTokens
+		cacheWrite += result.Usage.CacheCreationInputTokens
+		cacheRead += result.Usage.CacheReadInputTokens
+	}
+	summary := map[string]any{
+		"model": model, "mode": mode, "documents": len(results),
+		"input_tokens": input, "output_tokens": output,
+		"cache_creation_input_tokens": cacheWrite, "cache_read_input_tokens": cacheRead,
+	}
+	price, priced := claudePricesPerMTok[model]
+	summary["priced"] = priced || mode == "fixture"
+	if mode == "fixture" {
+		summary["cost_usd"] = 0.0 // recorded answer replayed, no API call
+	} else if priced {
+		summary["cost_usd"] = (float64(input)*price[0] + float64(cacheWrite)*price[0]*1.25 + float64(cacheRead)*price[2] + float64(output)*price[1]) / 1e6
+	}
+	return summary
 }
 
 func nullable(schema map[string]any) map[string]any {
@@ -298,6 +333,7 @@ func requestClaudeFile(ctx context.Context, file UploadedFile, examKey string) (
 	if err := json.Unmarshal([]byte(text.String()), &result); err != nil {
 		return claudeFileResult{}, fmt.Errorf("Claude Vision devolveu JSON inválido para %s", file.Metadata.Filename)
 	}
+	result.Usage = message.Usage
 	return result, nil
 }
 
@@ -321,20 +357,77 @@ func claudeFixtureFile(file UploadedFile) (claudeFileResult, error) {
 	return result, nil
 }
 
-func extractPatientClaude(ctx context.Context, files []UploadedFile, identity LocalIdentity) (map[string]any, error) {
+// claudePatientIdentity resolves the identity locally, never via Claude: the
+// operator's values when typed (validated by the handler), else the EyeSuite
+// identity panel read by the local OCR parser from the ORIGINAL documents.
+// ponytail: stops at the first sheet with a full identity (pre-fill speed); the
+// operator confirms it, so no OD/OS cross-check here.
+func claudePatientIdentity(ctx context.Context, originals []UploadedFile, typed LocalIdentity) (map[string]any, string, error) {
+	if typed.FullName != "" {
+		return map[string]any{"patient": map[string]any{"full_name": typed.FullName, "birth_date": typed.BirthDate}},
+			"contexto local do operador (não enviado ao Claude)", nil
+	}
+	identity := map[string]any{}
+	for _, file := range originals {
+		if file.Metadata.ExamType != "iol_calculation" && file.Metadata.ExamType != "EYESUITE" {
+			continue
+		}
+		read, err := eyesuite.ExtractIdentity(ctx, file.Data)
+		if err != nil || read == nil {
+			continue
+		}
+		mergeLocalPatientIdentity(identity, file.Metadata.Filename, read.FullName, read.BirthDateRaw, read.TimestampRaw, "DMY")
+		if localPatientIdentityComplete(identity) {
+			break
+		}
+	}
+	if !localPatientIdentityComplete(identity) {
+		return nil, "", errors.New("Claude Vision: nome e data de nascimento não foram lidos localmente do EyeSuite; informe-os manualmente")
+	}
+	return identity, "OCR local do EyeSuite original (não enviado ao Claude)", nil
+}
+
+// claudeLocalExamDates: the anonymizer blacks out every date, so Claude never
+// sees the exam dates (age, flow). They are read locally from the ORIGINAL
+// Pentacam/EyeSuite files and replace Claude's (time-only) reading of that file.
+func claudeLocalExamDates(ctx context.Context, originals []UploadedFile, analysis map[string]any) {
+	type examDate struct{ raw, order string }
+	reads, _ := parallelwork.Map(ctx, originals, len(originals), func(workContext context.Context, file UploadedFile) (examDate, error) {
+		switch checkpointExamKey(file.Metadata.ExamType) {
+		case "pentacam_corneal_tomography":
+			if read, err := pentacam.ExtractIdentity(workContext, file.Data); err == nil {
+				return examDate{read.ExamDateRaw, pentacam.DateOrder}, nil
+			}
+		case "iol_calculation":
+			if read, err := eyesuite.ExtractIdentity(workContext, file.Data); err == nil && read != nil {
+				return examDate{read.TimestampRaw, "DMY"}, nil
+			}
+		}
+		return examDate{}, nil
+	})
+	entries, _ := analysis["verificacao_identidade"].([]any)
+	for index, read := range reads {
+		if strings.TrimSpace(read.raw) == "" {
+			continue
+		}
+		for _, raw := range entries {
+			if entry, _ := raw.(map[string]any); entry != nil && entry["source"] == originals[index].Metadata.Filename {
+				entry["timestamp_lido"], entry["date_order"] = read.raw, read.order
+				entry["method"], entry["confidence"] = "local_ocr_tesseract", "deterministic_template"
+			}
+		}
+	}
+}
+
+func extractPatientClaude(ctx context.Context, files []UploadedFile, identity map[string]any, identitySource string) (map[string]any, error) {
 	status := claudeVisionStatus()
 	if !status.Available {
 		return nil, errors.New("Claude Vision indisponível: " + status.Reason)
 	}
-	// Gate before any network call: every byte sent must be an approved anonymizer output.
-	approved, err := approvedAnonymizedFiles()
-	if err != nil {
-		return nil, err
-	}
 	examKeys := make([]string, len(files))
 	for index, file := range files {
-		if _, ok := approved[file.Metadata.SHA256]; !ok {
-			return nil, fmt.Errorf("%s não é um PDF anonimizado liberado por anonymize_exams.py; o Claude Vision não aceita documentos originais", file.Metadata.Filename)
+		if !file.Anonymized || file.Metadata.ContentType != "application/pdf" {
+			return nil, fmt.Errorf("%s não passou pelo gate local de anonimização; o Claude Vision não aceita documentos originais", file.Metadata.Filename)
 		}
 		examKeys[index] = checkpointExamKey(file.Metadata.ExamType)
 		if !claudeVisionSupports(examKeys[index]) {
@@ -382,12 +475,15 @@ func extractPatientClaude(ctx context.Context, files []UploadedFile, identity Lo
 		"engine":               "claude_vision",
 		"model":                claudeVisionModel(),
 		"mode":                 status.Mode,
-		"scope":                "campos de _field_spec.json com caminho no app; PDFs anonimizados por anonymize_exams.py",
-		"identity_source":      "contexto local do operador (não enviado ao Claude)",
+		"scope":                "campos de _field_spec.json com caminho no app; PDFs rasterizados pelo gate local de anonimização",
+		"identity_source":      identitySource,
 		"clinical_use_warning": "Extração demonstrativa: confira os valores antes de confirmar.",
+		"claude_usage":         claudeUsageSummary(claudeVisionModel(), status.Mode, results),
 	}
 	analysis["claude_vision_evidence"] = evidence
-	analysis["patient"] = map[string]any{"full_name": identity.FullName, "birth_date": identity.BirthDate}
+	for key, value := range identity {
+		analysis[key] = value
+	}
 
 	enrichSourceFiles(analysis, files)
 	progress.Report(ctx, 100, "consolidation", "Extração Claude Vision concluída")

@@ -3,6 +3,7 @@ package eyesuite
 import (
 	"context"
 	"fmt"
+	"image"
 
 	"refratia/backend/src/shared/ocr"
 	"refratia/backend/src/shared/parallelwork"
@@ -21,6 +22,56 @@ func ExtractPDF(executionContext context.Context, data []byte) (Result, error) {
 		return Result{}, errorValue
 	}
 	return extractPDF(executionContext, data, true)
+}
+
+// identityBandFraction: the identity header (name, birth date, Calculation ID)
+// sits at ~13% of the page height and the exam timestamp at ~25% on the sample
+// EyeSuite reports. ponytail: fixed band; widen it if a layout prints lower.
+const identityBandFraction = 0.30
+
+// ExtractIdentity is the fast path for the identity pre-fill: OCR of the
+// header band only, 300 DPI first and 450 only when the panel was not read.
+func ExtractIdentity(executionContext context.Context, data []byte) (*Identity, error) {
+	if _, _, errorValue := pdfutil.Inspect(executionContext, data); errorValue != nil {
+		return nil, errorValue
+	}
+	var lastError error
+	for _, dpi := range []int{300, 450} {
+		identity, errorValue := extractIdentityBand(executionContext, data, dpi)
+		if errorValue == nil {
+			return &identity, nil
+		}
+		lastError = fmt.Errorf("%d DPI: %w", dpi, errorValue)
+	}
+	return nil, lastError
+}
+
+func extractIdentityBand(executionContext context.Context, data []byte, dpi int) (Identity, error) {
+	page, errorValue := pdfutil.RenderPageAtDPI(executionContext, data, 1, dpi)
+	if errorValue != nil {
+		return Identity{}, errorValue
+	}
+	decoded, errorValue := ocr.DecodeImage(page)
+	if errorValue != nil {
+		return Identity{}, errorValue
+	}
+	bounds := decoded.Bounds()
+	band := image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Max.X, bounds.Min.Y+int(float64(bounds.Dy())*identityBandFraction))
+	cropped, ok := decoded.(interface {
+		SubImage(image.Rectangle) image.Image
+	})
+	if !ok {
+		return Identity{}, fmt.Errorf("imagem sem recorte")
+	}
+	bandPNG, errorValue := ocr.EncodePNG(cropped.SubImage(band))
+	if errorValue != nil {
+		return Identity{}, errorValue
+	}
+	tsv, errorValue := ocr.RunTesseractTSV(executionContext, bandPNG)
+	if errorValue != nil {
+		return Identity{}, errorValue
+	}
+	return parseEyeSuiteIdentityTSV(tsv)
 }
 
 type dpiAttempt struct {

@@ -153,3 +153,15 @@ test('a future Pentacam reference date invalidates the window for every exam', (
   assert.deepEqual([d.eyes.OD.conduta, d.eyes.OS.conduta], [P, P])
   assert.match(stepText(d, 'OD'), /Pentacam com data futura \(2027-01-10\)/)
 })
+
+test('Flow B tree trace: numbers behind each node, absent past the node where the cascade stopped', () => {
+  const d = evaluateProtocol(B({ refr: both(r(1, -0.75)) }), TODAY)
+  const t = d.eyes.OD.flowB
+  assert.equal(d.eyes.OD.conduta, PB)
+  assert.deepEqual(t.refraction && [t.refraction.sph, t.refraction.cyl, t.refraction.se], [1, -0.75, 0.625])
+  assert.equal(t.cornea.apt, t.cornea.lerOk && t.cornea.ptaOk && t.cornea.kOk)
+  assert.equal(t.cornea.apt, true)
+  assert.deepEqual(t.range, { presbyond: true, customQ: true })
+  const pending = evaluateProtocol(B({ refr: both({}) }), TODAY).eyes.OD.flowB
+  assert.deepEqual(pending, { refraction: null, cornea: null, range: null })
+})

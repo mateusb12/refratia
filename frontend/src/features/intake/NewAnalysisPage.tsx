@@ -1,6 +1,7 @@
 import clsx from 'clsx'
 import { Check, Database, ScanText, Sparkles, UploadCloud } from 'lucide-react'
 import { formatCaseSavedTime, type SavedCase } from '../../shared/cases'
+import type { ClaudeAnonymizationPreview } from '../../shared/contracts/patient-analysis'
 import { Eyebrow, PrimaryButton, StatusBadge } from '../../shared/ui'
 import ExamProtocolChecklist from './ExamProtocolChecklist'
 import { hasCompleteOpticalBiometry } from './examProtocol'
@@ -11,16 +12,21 @@ import { IntakeAnalysisSummary, IntakeDocumentsDebug, PatientChangePreview } fro
 import { useIntakeWorkflow } from './useIntakeWorkflow'
 import { formatBirthDate } from '../../shared/date'
 
-const steps = [
+const baseSteps = [
   { title: 'Enviar exames', description: 'Carregar o caso' },
   { title: 'Conferir documentos', description: 'Exames recebidos' },
   { title: 'Conferir dados', description: 'Tipo e olho dos arquivos' },
   { title: 'Analisar arquivos', description: 'Processamento e OCR' },
   { title: 'Revisar relatório', description: 'Decisão médica' },
 ] as const
+const claudeSteps = [
+  baseSteps[0], baseSteps[1], baseSteps[2],
+  { title: 'Conferir anonimização', description: 'Documentos protegidos' },
+  baseSteps[3], baseSteps[4],
+] as const
 
-function ProcessSteps({ current, reachedStep, maxStep, onStepChange }: { current: number; reachedStep: number; maxStep: number; onStepChange: (step: number) => void }) {
-  return <ol className="mt-6 grid list-none grid-cols-5 gap-2 p-0 max-[1100px]:grid-cols-2 max-[580px]:grid-cols-1" aria-label="Etapas da análise">
+function ProcessSteps({ steps, current, reachedStep, maxStep, onStepChange }: { steps: ReadonlyArray<{ title: string; description: string }>; current: number; reachedStep: number; maxStep: number; onStepChange: (step: number) => void }) {
+  return <ol className={clsx('mt-6 grid list-none gap-2 p-0 max-[1100px]:grid-cols-2 max-[580px]:grid-cols-1', steps.length === 6 ? 'grid-cols-6' : 'grid-cols-5')} aria-label="Etapas da análise">
     {steps.map((step, index) => {
       const number = index + 1
       const completed = number !== current && number <= reachedStep
@@ -36,6 +42,33 @@ function ProcessSteps({ current, reachedStep, maxStep, onStepChange }: { current
   </ol>
 }
 
+function ClaudeAnonymizationReview({ preview, busy, onConfirm }: { preview: ClaudeAnonymizationPreview; busy: boolean; onConfirm: () => void }) {
+  return <div className="mt-4 rounded-xl border border-warning/40 bg-warning-soft/40 p-4">
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <span className="text-xs font-bold uppercase tracking-[0.12em] text-warning">CONFERIR ANONIMIZAÇÃO</span>
+        <h3 className="mb-0 mt-1 font-display text-lg">Confira os documentos antes do Claude Vision</h3>
+        <p className="mb-0 mt-1 text-sm leading-relaxed text-text-secondary">Verifique se todos os nomes, datas de nascimento, IDs e outros dados identificáveis foram cobertos. O Claude ainda não recebeu estes arquivos.</p>
+      </div>
+      <StatusBadge tone="warning">Aguardando sua confirmação</StatusBadge>
+    </div>
+    <div className="mt-4 grid gap-4 lg:grid-cols-2">
+      {preview.files.map((file) => <article className="overflow-hidden rounded-lg border border-border bg-surface" key={`${file.filename}-${file.size}`}>
+        <iframe className="h-[300px] w-full bg-white" src={file.signed_url} title={`Documento anonimizado ${file.filename}`} />
+        <div className="border-t border-border p-3">
+          <strong className="block truncate text-sm" title={file.filename}>{file.filename}</strong>
+          <span className="text-xs text-text-secondary">PDF rasterizado · {(file.size / 1024 / 1024).toFixed(2)} MB</span>
+        </div>
+      </article>)}
+    </div>
+    <div className="mt-5 border-t border-warning/30 pt-4">
+      <PrimaryButton className="min-h-14 w-full max-w-md px-6 py-3 text-base font-extrabold" disabled={busy} onClick={onConfirm}>
+        {busy ? 'Iniciando Claude Vision…' : 'Confirmar anonimização e iniciar Claude Vision'}
+      </PrimaryButton>
+    </div>
+  </div>
+}
+
 export default function NewAnalysisPage({
   visible,
   cases,
@@ -48,13 +81,17 @@ export default function NewAnalysisPage({
   onOpenCase: (caseId: string) => void
 }) {
   const intake = useIntakeWorkflow(onCaseConfirmed)
+  const claudeSelected = intake.extractionEngine === 'claude'
   const workflowStep = intake.intakePreview
-    ? 4
-    : intake.intakeFiles.length > 0
-      ? intake.intakeWorkflowStep
-      : 1
+    ? intake.intakeWorkflowStep
+    : claudeSelected && intake.claudeAnonymizationPreview
+      ? 4
+      : intake.intakeFiles.length > 0 ? intake.intakeWorkflowStep : 1
+  const visibleSteps = claudeSelected ? claudeSteps : baseSteps
   const workflowStatus = intake.intakePreview
     ? 'Análise concluída'
+    : claudeSelected && intake.claudeAnonymizationPreview
+      ? 'Confira os documentos anonimizados'
     : intake.intakeFiles.length > 0
       ? intake.intakeWorkflowStep >= 4
         ? 'Analisando arquivos'
@@ -112,12 +149,14 @@ export default function NewAnalysisPage({
     setIntakePreview,
     claudeIdentity,
     claudeIdentityComplete,
+    claudeIdentityLocked,
+    claudeIdentityStatus,
+    setClaudeIdentityLocked,
     claudeStatus,
     extractionEngine,
     setClaudeIdentity,
     setExtractionEngine,
   } = intake
-  const claudeSelected = extractionEngine === 'claude'
   const engineLabel = claudeSelected
     ? `Claude Vision — Demonstração${claudeStatus?.mode === 'fixture' ? ' (resposta gravada, sem chamada à API)' : claudeStatus?.model ? ` (${claudeStatus.model})` : ''}`
     : 'OCR atual (Tesseract)'
@@ -141,12 +180,15 @@ export default function NewAnalysisPage({
                       <p className="mb-0 mt-1 text-sm font-semibold text-text-primary">{workflowStatus}</p>
                     </div>
                     <StatusBadge tone={workflowStep === 2 ? 'warning' : workflowStep >= 4 ? 'success' : 'neutral'}>
-                      Etapa {Math.min(workflowStep, steps.length)} de {steps.length}
+                      Etapa {Math.min(workflowStep, visibleSteps.length)} de {visibleSteps.length}
                     </StatusBadge>
                   </div>
                   <ProcessSteps
+                    steps={visibleSteps}
                     current={workflowStep}
-                    maxStep={intakeWorkflowStep >= 4 || intakeBusy || intakePreview
+                    maxStep={claudeSelected
+                      ? intakePreview ? 5 : intake.claudeAnonymizationPreview ? 4 : 3
+                      : intakeWorkflowStep >= 4 || intakeBusy || intakePreview
                         ? 4
                         : intakeFiles.length > 0
                           ? 3
@@ -207,7 +249,7 @@ export default function NewAnalysisPage({
                                 intakeCheckpointBusy ||
                                 !intakeClassificationComplete ||
                                 !opticalBiometryComplete ||
-                                (claudeSelected && (!claudeStatus?.available || !claudeIdentityComplete))
+                                (claudeSelected && (!claudeStatus?.available || !claudeIdentityComplete || claudeIdentityStatus === 'reading'))
                           }
                           onClick={() => {
                             if (workflowStep < 3) {
@@ -268,29 +310,44 @@ export default function NewAnalysisPage({
                       {claudeSelected && (
                         <div className="mt-3 grid gap-3">
                           <p className="m-0 text-xs text-text-secondary">
-                            Somente PDFs gerados e liberados por <code>frontend/scripts/anonymize_exams.py</code> são aceitos; documentos originais são recusados pelo backend.
+                            O backend anonimiza os documentos localmente e só envia ao Claude PDFs rasterizados que passarem pela verificação; em caso de dúvida, a análise é bloqueada.
                             {claudeStatus?.mode === 'fixture' && ' Modo fixture: a resposta gravada do Claude é reproduzida sem chamar a API.'}
                           </p>
-                          <p className="m-0 text-xs text-text-secondary">
-                            Identificação do paciente (contexto local autorizado; não é enviada ao Claude):
-                          </p>
+                          <div className="flex items-center justify-between gap-3">
+                            <p className="m-0 text-xs text-text-secondary">
+                              Identificação do paciente ({claudeIdentityStatus === 'reading'
+                                ? 'lendo o EyeSuite original por OCR local…'
+                                : claudeIdentityStatus === 'read'
+                                  ? 'lida do EyeSuite original por OCR local'
+                                  : claudeIdentityStatus === 'failed'
+                                    ? 'OCR local não leu o EyeSuite; preencha ou deixe vazio'
+                                    : 'lida localmente do EyeSuite'}; nunca é enviada ao Claude):
+                            </p>
+                            {claudeIdentityLocked && (
+                              <button className="rounded-lg border border-border px-3 py-1 text-xs font-semibold" onClick={() => setClaudeIdentityLocked(false)} type="button">
+                                Editar
+                              </button>
+                            )}
+                          </div>
                           <div className="grid gap-3 sm:grid-cols-2">
                             <label className="grid gap-1 text-xs font-semibold">
                               Nome completo
-                              <input
-                                className="rounded-lg border border-border bg-surface px-3 py-2 text-sm"
+                              {claudeIdentityStatus === 'reading' ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
+                                className="rounded-lg border border-border bg-surface px-3 py-2 text-sm read-only:cursor-not-allowed read-only:opacity-70"
                                 onChange={(event) => setClaudeIdentity((current) => ({ ...current, fullName: event.target.value }))}
+                                readOnly={claudeIdentityLocked}
                                 value={claudeIdentity.fullName}
-                              />
+                              />}
                             </label>
                             <label className="grid gap-1 text-xs font-semibold">
                               Data de nascimento
-                              <input
-                                className="rounded-lg border border-border bg-surface px-3 py-2 text-sm"
+                              {claudeIdentityStatus === 'reading' ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
+                                className="rounded-lg border border-border bg-surface px-3 py-2 text-sm read-only:cursor-not-allowed read-only:opacity-70"
                                 onChange={(event) => setClaudeIdentity((current) => ({ ...current, birthDate: event.target.value }))}
+                                readOnly={claudeIdentityLocked}
                                 type="date"
                                 value={claudeIdentity.birthDate}
-                              />
+                              />}
                             </label>
                           </div>
                         </div>
@@ -344,6 +401,14 @@ export default function NewAnalysisPage({
                       />
                     )}
                     </>}
+
+                    {workflowStep === 4 && claudeSelected && intake.claudeAnonymizationPreview && (
+                      <ClaudeAnonymizationReview
+                        busy={intakeBusy}
+                        onConfirm={() => { void analyzeIntake() }}
+                        preview={intake.claudeAnonymizationPreview}
+                      />
+                    )}
 
                     {workflowStep >= 4 && intakeBusy && (
                       <p className="mb-0 mt-4 text-xs font-bold text-text-secondary" data-testid="extraction-engine">Motor: {engineLabel}</p>
@@ -459,6 +524,7 @@ export default function NewAnalysisPage({
                           : 'Não foi possível determinar com segurança se este paciente já possui cadastro. Revise a identidade antes de confirmar.'}
                     </p>
 
+                    <ClaudeUsageCard notes={intakePreview.analysis.extraction_notes} />
                     <PatientChangePreview preview={intakePreview} />
                     <IntakeDocumentsDebug localPreviews={intakeLocalPreviews} preview={intakePreview} />
                     <IntakeAnalysisSummary analysis={intakePreview.analysis} showOverview={false} showFallbackWarning={false} />
@@ -527,3 +593,36 @@ export default function NewAnalysisPage({
 )
 }
 
+// Claude Vision cost of this run (backend: extraction_notes.claude_usage, priced from the per-file API usage).
+function ClaudeUsageCard({ notes }: { notes?: Record<string, unknown> }) {
+  const usage = notes?.claude_usage as {
+    model?: string
+    mode?: string
+    documents?: number
+    input_tokens?: number
+    output_tokens?: number
+    cache_read_input_tokens?: number
+    cache_creation_input_tokens?: number
+    priced?: boolean
+    cost_usd?: number
+  } | undefined
+  if (!usage) return null
+  const tokens = (value?: number) => (value ?? 0).toLocaleString('pt-BR')
+  const cost = usage.mode === 'fixture'
+    ? 'US$ 0 (resposta gravada, sem chamada à API)'
+    : usage.priced && typeof usage.cost_usd === 'number'
+      ? `US$ ${usage.cost_usd.toLocaleString('pt-BR', { minimumFractionDigits: 4, maximumFractionDigits: 4 })}`
+      : 'preço desconhecido para este modelo'
+  const cached = (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0)
+  return (
+    <div className="mt-4 rounded-lg border border-border bg-surface p-4">
+      <p className="m-0 text-xs font-bold uppercase tracking-wide text-primary">Custo do Claude Vision</p>
+      <p className="mb-0 mt-1 text-2xl font-extrabold text-text-primary">{cost}</p>
+      <p className="mb-0 mt-1 text-xs text-text-secondary">
+        {usage.model} · {usage.documents ?? 0} documento(s) · {tokens(usage.input_tokens)} tokens de entrada · {tokens(usage.output_tokens)} tokens de saída
+        {cached > 0 ? ` · ${tokens(cached)} tokens em cache` : ''}
+      </p>
+      <p className="mb-0 mt-1 text-xs text-text-secondary">Estimativa pelas tarifas públicas da API Anthropic; o valor faturado aparece no Console.</p>
+    </div>
+  )
+}

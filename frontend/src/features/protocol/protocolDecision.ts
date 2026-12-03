@@ -69,7 +69,23 @@ export interface EyeDecision {
   /** §0.C qualidade do exame: decisive Pentacam data of this eye carry confidence "suspeita — revisar" (null: consistent) */
   review: string | null
   certainty: 'definitiva' | 'condicional' | 'pendente' | null
+  /** Flow B only: the numbers behind each node of the decision tree (absent where the cascade stopped earlier) */
+  flowB?: FlowBTrace
 }
+
+export interface FlowBTrace {
+  refraction: { sph: number; cyl: number; se: number; source: string | null } | null
+  cornea: { km: number; pachy: number; diopters: number; ler: number; pta: number; oz: number; k: number; lerOk: boolean; ptaOk: boolean; kOk: boolean; apt: boolean } | null
+  range: { presbyond: boolean; customQ: boolean } | null
+}
+
+/** Flow B, Saída 1 (§6): the refractive ranges as [min, max] SE bands, for the screen. */
+export const FLOW_B_RANGES = {
+  presbyond: [[-9, 5.75]] as [number, number][],
+  // −7…−3 and −0,50…−6,00 (cyl ≤ 3,00 D) drawn as one band; the cylinder condition stays in flowBEye
+  customQ: [[-7, -0.5], [0.5, 3.25]] as [number, number][],
+}
+export const FLOW_B_LIMITS = { ler: LASER.ler, pta: LASER.pta, kMin: LASER.kMin, kMax: LASER.kMax }
 
 export interface Step { rule: string; text: string; outcome: 'ok' | 'warn' | 'fail' | 'pending' | 'info' } // warn: item 69 yellow marker
 
@@ -559,28 +575,33 @@ function flowBEye(analysis: any, eye: Eye, reference: WindowReference): EyeDecis
   const p = pentacamEye(analysis, eye)
   const ectasia = ectasiaObservation(p)
   const observations: Obs[] = ectasia ? [ectasia] : []
+  const trace: FlowBTrace = { refraction: null, cornea: null, range: null }
+  const traced = (decision: EyeDecision) => ({ ...decision, flowB: trace })
   const refr = refractionOf(analysis, eye, reference)
-  if (!refr.ok) return pendingEye(steps, 'Fluxo B · faixa refracional', refr.text, 'refração', observations)
+  if (!refr.ok) return traced(pendingEye(steps, 'Fluxo B · faixa refracional', refr.text, 'refração', observations))
   const { sph, cyl, se } = refr
+  trace.refraction = { sph, cyl, se, source: refr.source }
   const km = kmOf(p), pachy = thinnestOf(p)
   if (km === null || pachy === null) {
     const what = [km === null ? 'Km' : null, pachy === null ? 'paquimetria do ponto mais fino' : null].filter(Boolean).join(' e ')
-    return pendingEye(steps, 'Fluxo B · Saída 1 (córnea apta)', `${what} do Pentacam ausente(s)`, `${what} (Pentacam)`, observations)
+    return traced(pendingEye(steps, 'Fluxo B · Saída 1 (córnea apta)', `${what} do Pentacam ausente(s)`, `${what} (Pentacam)`, observations))
   }
   // §6 item 45 / §10 (m): + 2,00 D presbyopic near target on both eyes; flap 90 µm and ΔK 0,839 (flap ablations, §2)
   const diopters = Math.max(Math.abs(toCornea(sph)), Math.abs(toCornea(sph + cyl))) + LASER.presbyAddD
   const t = tissue(pachy, diopters, LASER.flapUm)
   const k = kFinal(km, se, LASER.dkLasik)
   const apt = t.lerOk && t.ptaOk && inK(k)
+  trace.cornea = { km, pachy, diopters, ler: t.ler, pta: t.pta, oz: t.oz, k, lerOk: t.lerOk, ptaOk: t.ptaOk, kOk: inK(k), apt }
   steps.push({ rule: 'Fluxo B · córnea apta? (critérios da Etapa 4)', text: `SE ${signed(se)} D (esfera ${signed(sph)}, cilindro ${signed(cyl)}) · Km ${fmt(km)} D, paquimetria ${pachy} µm, ablação sobre ${fmt(diopters)} D (inclui +2,00 D do alvo de perto) · ${tissueText('perfil presbiópico', t, k)} → ${apt ? 'apta' : 'não apta'}`, outcome: apt ? 'ok' : 'fail' })
-  if (!apt) return abEye(CONDUTA.ambulatory, steps, [], [...observations, { type: 'encaminhamento_ambulatorio_presbiopia', text: ENCAMINHAMENTO_PRESBIOPIA }])
+  if (!apt) return traced(abEye(CONDUTA.ambulatory, steps, [], [...observations, { type: 'encaminhamento_ambulatorio_presbiopia', text: ENCAMINHAMENTO_PRESBIOPIA }]))
   // Saída 1 ranges (§2, §6): Presbyond −9,00 to +5,75 D incl. emmetropia; Custom-Q +0,50 to +3,25, −3 to −7,
   // −0,50 to −6,00 with astigmatism up to 3,00 D, or emmetropia (plano).
   const presbyond = se >= -9 && se <= 5.75
   const customQ = (se >= 0.5 && se <= 3.25) || (se <= -3 && se >= -7) || (se <= -0.5 && se >= -6 && Math.abs(cyl) <= 3) || (sph === 0 && cyl === 0)
   const options = [presbyond ? OPTION.presbyond : null, customQ ? OPTION.customQ : null].filter(Boolean) as string[]
+  trace.range = { presbyond, customQ }
   steps.push({ rule: 'Fluxo B · Saída 1 (faixa refracional)', text: `SE ${signed(se)} D → Presbyond ${presbyond ? 'dentro' : 'fora'} de −9,00 a +5,75 D · Custom-Q/PresbyLASIK ${customQ ? 'dentro' : 'fora'} das faixas documentadas`, outcome: options.length ? 'ok' : 'fail' })
-  return abEye(options.length ? join(...options) : CONDUTA.presbyOutOfRange, steps, [], observations)
+  return traced(abEye(options.length ? join(...options) : CONDUTA.presbyOutOfRange, steps, [], observations))
 }
 
 function blankEye(conduta: string | null, tone: Tone, observations: { type: string; text: string }[] = []): EyeDecision {

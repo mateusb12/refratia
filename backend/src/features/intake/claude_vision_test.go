@@ -167,11 +167,36 @@ func TestClaudeVisionRejectsUnapprovedDocuments(t *testing.T) {
 
 	for _, data := range []string{"needs review", "auto ok, not reviewed", "original identifiable"} {
 		file := UploadedFile{Data: []byte(data), Metadata: FileMetadata{Filename: "x.pdf", SHA256: sha256Hex([]byte(data)), ExamType: "pentacam_corneal_tomography", Eye: "OD"}}
-		if _, err := extractPatientClaude(t.Context(), []UploadedFile{file}, LocalIdentity{FullName: "A B", BirthDate: "1970-01-01"}); err == nil {
+		if _, err := extractPatientClaude(t.Context(), []UploadedFile{file}, nil, ""); err == nil {
 			t.Errorf("%q accepted", data)
 		}
 	}
 	if approved, _ := approvedAnonymizedFiles(); len(approved) != 1 || approved[sha256Hex([]byte("anonymized"))] == "" {
 		t.Errorf("approved = %v", approved)
+	}
+}
+
+func TestClaudePatientIdentityTypedOrLocal(t *testing.T) {
+	identity, source, err := claudePatientIdentity(t.Context(), nil, LocalIdentity{FullName: "Ana Lima", BirthDate: "1970-01-02"})
+	if err != nil || source == "" || identity["patient"].(map[string]any)["full_name"] != "Ana Lima" {
+		t.Fatalf("typed identity = %v %q %v", identity, source, err)
+	}
+	// Nothing typed and no readable EyeSuite: blocked, never an empty identity.
+	unreadable := UploadedFile{Data: []byte("not a pdf"), Metadata: FileMetadata{Filename: "e.pdf", ExamType: "iol_calculation", Eye: "AO"}}
+	if _, _, err := claudePatientIdentity(t.Context(), []UploadedFile{unreadable}, LocalIdentity{}); err == nil {
+		t.Fatal("unreadable EyeSuite accepted without a typed identity")
+	}
+}
+
+func TestClaudeUsageSummaryCost(t *testing.T) {
+	results := []claudeFileResult{{}, {}}
+	results[0].Usage.InputTokens, results[0].Usage.OutputTokens = 600_000, 100_000
+	results[1].Usage.InputTokens, results[1].Usage.CacheReadInputTokens = 400_000, 1_000_000
+	// sonnet 5.5: 1M input × $2 + 100k output × $10 + 1M cache read × $0.10 = $3.10
+	if cost := claudeUsageSummary("claude-sonnet-5-5", "live", results)["cost_usd"].(float64); cost < 3.0999 || cost > 3.1001 {
+		t.Fatalf("cost = %v", cost)
+	}
+	if summary := claudeUsageSummary("unknown-model", "live", results); summary["priced"] != false || summary["cost_usd"] != nil {
+		t.Fatalf("unknown model priced: %v", summary)
 	}
 }

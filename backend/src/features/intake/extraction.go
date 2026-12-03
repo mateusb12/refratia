@@ -60,8 +60,9 @@ Retorne somente este objeto JSON, usando null apenas quando o campo não estiver
 No documento EyeSuite, leia AL como comprimento axial, K1/K2/K como ceratometria, -AST como astigmatismo, ACD, LT, WTW e Target Refraction. Preserve sinais negativos, casas decimais e eixos. A refração alvo pode estar impressa uma vez para cada olho ou uma vez para o exame; nesse caso replique o mesmo valor nos dois olhos.`
 
 type UploadedFile struct {
-	Metadata FileMetadata
-	Data     []byte
+	Metadata   FileMetadata
+	Data       []byte
+	Anonymized bool
 }
 
 type openAIResponse struct {

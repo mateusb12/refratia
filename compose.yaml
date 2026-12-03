@@ -26,6 +26,7 @@ services:
       AWS_ENDPOINT_URL_S3: ${AWS_ENDPOINT_URL_S3:-http://minio:9000}
       AWS_PUBLIC_ENDPOINT_URL_S3: ${AWS_PUBLIC_ENDPOINT_URL_S3:-http://localhost:9000}
       AWS_EC2_METADATA_DISABLED: "true"
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-5.4-mini}
       DATABASE_URL: ${DATABASE_URL:-}
@@ -49,6 +50,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 90s
 
   minio:
     image: docker.io/pgsty/silo:RELEASE.2026-10-18T00-00-00Z

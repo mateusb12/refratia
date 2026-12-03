@@ -215,7 +215,8 @@ func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request
 	}
 
 	// Extraction engine: OCR (default) or the optional Claude Vision demo, which
-	// needs the patient identity from the operator (the documents are anonymized).
+	// attaches the patient identity locally: typed by the operator, or else read
+	// by the local OCR from the original EyeSuite (the documents are anonymized).
 	engine := request.FormValue("engine")
 	var localIdentity LocalIdentity
 	switch engine {
@@ -230,8 +231,9 @@ func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request
 			FullName:  strings.TrimSpace(request.FormValue("patientName")),
 			BirthDate: strings.TrimSpace(request.FormValue("patientBirthDate")),
 		}
-		if _, err := time.Parse("2006-01-02", localIdentity.BirthDate); err != nil || localIdentity.FullName == "" {
-			httpresponse.WriteError(responseWriter, http.StatusUnprocessableEntity, "Claude Vision: informe nome e data de nascimento (AAAA-MM-DD) do paciente; os documentos anonimizados não os contêm")
+		typed := localIdentity.FullName != "" || localIdentity.BirthDate != ""
+		if _, err := time.Parse("2006-01-02", localIdentity.BirthDate); typed && (err != nil || localIdentity.FullName == "") {
+			httpresponse.WriteError(responseWriter, http.StatusUnprocessableEntity, "Claude Vision: informe nome e data de nascimento (AAAA-MM-DD) juntos, ou deixe ambos vazios para leitura local do EyeSuite")
 			return
 		}
 	default:
@@ -269,7 +271,10 @@ func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request
 			stream.Report,
 		)
 
-		stream.Attach(progressTracking.From(requestContext))
+		// Anonymize is a short pre-step, not a reconnectable analysis run.
+		if request.URL.Query().Get("phase") != "anonymize" {
+			stream.Attach(progressTracking.From(requestContext))
+		}
 
 		progress.Report(
 			requestContext,
@@ -307,6 +312,59 @@ func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request
 		client,
 	)
 
+	var claudeFiles []UploadedFile
+	if engine == "claude" {
+		phase := request.URL.Query().Get("phase")
+		if phase == "identity" {
+			// Pre-fill for the operator: local OCR of the original EyeSuite only.
+			identity, _, identityErr := claudePatientIdentity(requestContext, files, LocalIdentity{})
+			if identityErr != nil {
+				fail(http.StatusUnprocessableEntity, identityErr.Error())
+				return
+			}
+			patient, _ := identity["patient"].(map[string]any)
+			responseWriter.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(responseWriter).Encode(map[string]any{"fullName": patient["full_name"], "birthDate": patient["birth_date"]})
+			return
+		}
+		if phase == "anonymize" {
+			token := "anon-" + randomToken()
+			anonymous, anonymizationErr := anonymizeClaudeFiles(requestContext, client, files, token)
+			if anonymizationErr != nil {
+				fail(http.StatusUnprocessableEntity, anonymizationErr.Error())
+				return
+			}
+			if err := saveAnonymizationManifest(requestContext, client, token, anonymous); err != nil {
+				fail(http.StatusBadGateway, "não foi possível guardar a conferência de anonimização")
+				return
+			}
+			preview, err := anonymizationPreview(requestContext, token, anonymous)
+			if err != nil {
+				fail(http.StatusBadGateway, "não foi possível gerar a conferência de anonimização")
+				return
+			}
+			if stream != nil {
+				stream.WriteResult(preview)
+			} else {
+				responseWriter.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(responseWriter).Encode(preview)
+			}
+			return
+		}
+
+		token := request.FormValue("anonymizationToken")
+		if token == "" {
+			fail(http.StatusUnprocessableEntity, "confirme a anonimização antes de iniciar o Claude Vision")
+			return
+		}
+		var loadErr error
+		claudeFiles, loadErr = loadAnonymizedClaudeFiles(requestContext, client, token, files)
+		if loadErr != nil {
+			fail(http.StatusUnprocessableEntity, loadErr.Error())
+			return
+		}
+	}
+
 	requestContext = withFileCheckpointStorage(
 		requestContext,
 		client,
@@ -326,7 +384,18 @@ func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request
 	var analysis map[string]any
 	var extractionErr error
 	if engine == "claude" {
-		analysis, extractionErr = extractPatientClaude(progress.WithRange(requestContext, 8, 88), files, localIdentity)
+		progress.Report(requestContext, 9, "anonymization", "Anonimizando documentos localmente")
+		progress.Report(requestContext, 10, "identity", "Lendo identificação do paciente localmente")
+		identity, identitySource, identityErr := claudePatientIdentity(requestContext, files, localIdentity)
+		if identityErr != nil {
+			fail(http.StatusUnprocessableEntity, identityErr.Error())
+			return
+		}
+		analysis, extractionErr = extractPatientClaude(progress.WithRange(requestContext, 12, 88), claudeFiles, identity, identitySource)
+		if extractionErr == nil {
+			progress.Report(requestContext, 89, "identity", "Lendo datas dos exames localmente")
+			claudeLocalExamDates(requestContext, files, analysis)
+		}
 	} else {
 		analysis, extractionErr = extractPatient(
 			progress.WithRange(requestContext, 8, 88),
@@ -659,6 +728,33 @@ func hasCompleteOpticalBiometry(files []UploadedFile) bool {
 		}
 	}
 	return hasAO || (hasOD && hasOS)
+}
+
+func anonymizationPreview(ctx context.Context, token string, files []UploadedFile) (map[string]any, error) {
+	presigner, err := fileStorage.NewPresigner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	previewFiles := make([]FileMetadata, len(files))
+	for index, file := range files {
+		metadata := file.Metadata
+		metadata.ContentType = "application/pdf"
+		metadata.Size = int64(len(file.Data))
+		request, signErr := presigner.PresignGetObject(ctx, &s3.GetObjectInput{
+			Bucket: aws.String(storageBucket()),
+			Key:    aws.String(file.Metadata.Key),
+		})
+		if signErr != nil {
+			return nil, signErr
+		}
+		metadata.SignedURL = request.URL
+		previewFiles[index] = metadata
+	}
+	return map[string]any{
+		"token":   token,
+		"files":   previewFiles,
+		"message": "Documentos anonimizados armazenados. Confira as áreas cobertas antes de iniciar o Claude Vision.",
+	}, nil
 }
 
 func (handler Handler) ConfirmIntake(responseWriter http.ResponseWriter, request *http.Request) {

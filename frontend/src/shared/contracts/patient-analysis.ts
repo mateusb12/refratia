@@ -80,6 +80,12 @@ export interface IntakePreview {
   message: string
 }
 
+export interface ClaudeAnonymizationPreview {
+  token: string
+  files: Array<{ filename: string; contentType: string; size: number; signed_url?: string }>
+  message: string
+}
+
 export function isIntakePreview(value: unknown): value is IntakePreview {
   if (!value || typeof value !== 'object') return false
   const result = value as Partial<IntakePreview>
