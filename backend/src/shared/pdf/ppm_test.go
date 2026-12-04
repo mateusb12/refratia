@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 func decodeToRGBA(t *testing.T, pngData []byte) *image.RGBA {
@@ -27,13 +29,10 @@ func decodeToRGBA(t *testing.T, pngData []byte) *image.RGBA {
 
 // RenderPageAtDPI must decode to exactly the pixels of `pdftoppm -png`.
 func TestRenderPageAtDPIMatchesPdftoppmPNG(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	pdfPath := "../../../../frontend/data/maria-gorete/PENTACAM OD MARIA GORETE.pdf"
+	pdfPath := testcorpus.Path(t, "maria-gorete/PENTACAM OD MARIA GORETE.pdf")
 	pdfData, readError := os.ReadFile(pdfPath)
 	if readError != nil {
-		t.Skip(readError)
+		t.Fatal(readError)
 	}
 	for _, render := range []struct{ page, dpi int }{{1, 100}, {8, 450}} {
 		prefix := filepath.Join(t.TempDir(), "page")
@@ -53,14 +52,11 @@ func TestRenderPageAtDPIMatchesPdftoppmPNG(t *testing.T) {
 	}
 }
 
-func TestRenderAllPagesAtDPIMatchesPdftoppmPNG(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	pdfPath := "../../../../frontend/data/maria-gorete/PENTACAM OD MARIA GORETE.pdf"
+func TestRenderPagesAtDPIMatchesPdftoppmPNG(t *testing.T) {
+	pdfPath := testcorpus.Path(t, "maria-gorete/PENTACAM OD MARIA GORETE.pdf")
 	pdfData, readError := os.ReadFile(pdfPath)
 	if readError != nil {
-		t.Skip(readError)
+		t.Fatal(readError)
 	}
 	pageCount, _, inspectError := Inspect(context.Background(), pdfData)
 	if inspectError != nil {
@@ -70,7 +66,7 @@ func TestRenderAllPagesAtDPIMatchesPdftoppmPNG(t *testing.T) {
 	if output, runError := exec.Command("pdftoppm", "-png", "-r", "100", pdfPath, prefix).CombinedOutput(); runError != nil {
 		t.Fatalf("pdftoppm: %v %s", runError, output)
 	}
-	gotPages, renderError := RenderAllPagesAtDPI(context.Background(), pdfData, pageCount, 100)
+	gotPages, renderError := RenderPagesAtDPI(context.Background(), pdfData, pageCount, 100)
 	if renderError != nil {
 		t.Fatal(renderError)
 	}

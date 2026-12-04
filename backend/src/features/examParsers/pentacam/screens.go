@@ -83,7 +83,7 @@ const screenReadWorkers = 3
 // report is simply not in the map. When a screen appears on several pages
 // (aberrometry) the first page wins.
 func DetectScreens(executionContext context.Context, data []byte, pageCount int) (map[Screen]int, error) {
-	pages, renderError := pdfutil.RenderAllPagesAtDPI(executionContext, data, pageCount, 100)
+	pages, renderError := pdfutil.RenderPagesAtDPI(executionContext, data, pageCount, 100)
 	if renderError != nil {
 		return nil, renderError
 	}

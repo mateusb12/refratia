@@ -8,9 +8,11 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react'
-import { API_URL } from '../../shared/api'
+import { API_URL, isNdjson, readJson, readNdjson } from '../../shared/api'
 import { examContracts } from '../../shared/contracts/exam-contracts'
-import { classifyFilename, filenamePrefixByExam } from '../../shared/contracts/filenameClassification'
+import { classifyFilename, examType as catalogExamType } from '../../shared/contracts/examCatalog'
+import { STREAM_EVENT, type StreamEvent, type TaskStatus } from '../../shared/contracts/stream'
+import { clampPercent, formatFileSize } from '../../shared/format'
 import { Eyebrow } from '../../shared/ui'
 
 interface BenchmarkField {
@@ -21,10 +23,8 @@ interface BenchmarkField {
   value?: string
 }
 
-interface BenchmarkEvent {
-  type: 'progress' | 'task_progress' | 'fields' | 'result' | 'error'
-  percent?: number
-  message?: string
+// Backend benchmarkFieldsEvent: the shared progress event plus the benchmark's own fields.
+interface BenchmarkEvent extends StreamEvent {
   examType?: string
   eye?: string
   elapsedMs?: number
@@ -33,16 +33,12 @@ interface BenchmarkEvent {
   total?: number
   supported?: boolean
   error?: string
-  taskId?: string
-  taskLabel?: string
-  taskStatus?: 'running' | 'completed' | 'failed'
-  taskPercent?: number
 }
 
 interface BenchmarkTask {
   taskId: string
   taskLabel: string
-  taskStatus: 'running' | 'completed' | 'failed'
+  taskStatus: TaskStatus
   taskPercent: number
   startedAt: number
   elapsedMs?: number
@@ -74,14 +70,11 @@ function duration(ms?: number) {
   return `${minutes}m ${rest}s`
 }
 
+// The backend labels a benchmark exam by its filename label (PENTACAM, EYESUITE…), as do its events.
 function filenameMetadata(name: string) {
   const classification = classifyFilename(name)
   if (!classification) return null
-
-  return {
-    type: filenamePrefixByExam[classification.examType],
-    eye: classification.eye,
-  }
+  return { type: catalogExamType(classification.examType)!.filenameLabel, eye: classification.eye }
 }
 
 export default function BenchmarkOcrPage() {
@@ -200,46 +193,14 @@ export default function BenchmarkOcrPage() {
         },
       )
 
-      const contentType =
-        response.headers.get('content-type') ?? ''
-
-      if (!contentType.includes('application/x-ndjson')) {
-        const text = await response.text()
-
-        let message = `Falha no benchmark (HTTP ${response.status})`
-
-        try {
-          const parsed = JSON.parse(text)
-
-          if (typeof parsed?.error === 'string') {
-            message = parsed.error
-          }
-        } catch {
-        }
-
-        throw new Error(message)
+      if (!isNdjson(response)) {
+        await readJson(response, 'Falha no benchmark')
+        throw new Error(`Falha no benchmark (HTTP ${response.status})`)
       }
 
-      if (!response.body) {
-        throw new Error(
-          'O backend não disponibilizou o stream.',
-        )
-      }
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-
-      let buffer = ''
-
-      const consume = (line: string) => {
-        const trimmed = line.trim()
-        if (!trimmed) return
-
-        const event =
-          JSON.parse(trimmed) as BenchmarkEvent
-
+      await readNdjson<BenchmarkEvent>(response, (event) => {
         if (
-          event.type === 'task_progress' &&
+          event.type === STREAM_EVENT.taskProgress &&
           event.taskId &&
           event.taskLabel &&
           event.taskStatus
@@ -269,15 +230,7 @@ export default function BenchmarkOcrPage() {
         }
 
         if (typeof event.percent === 'number') {
-          setProgress(
-            Math.max(
-              0,
-              Math.min(
-                100,
-                Math.round(event.percent),
-              ),
-            ),
-          )
+          setProgress(clampPercent(event.percent))
         }
 
         if (event.message) {
@@ -292,7 +245,7 @@ export default function BenchmarkOcrPage() {
           setEye(event.eye)
         }
 
-        if (event.type === 'fields') {
+        if (event.type === STREAM_EVENT.fields) {
           setFields((current) => {
             const merged = new Map(
               current.map((field) => [field.key, field]),
@@ -312,7 +265,7 @@ export default function BenchmarkOcrPage() {
           return
         }
 
-        if (event.type === 'error') {
+        if (event.type === STREAM_EVENT.error) {
           throw new Error(
             event.error ||
               event.message ||
@@ -320,39 +273,14 @@ export default function BenchmarkOcrPage() {
           )
         }
 
-        if (event.type === 'result') {
+        if (event.type === STREAM_EVENT.result) {
           setFields(event.fields ?? [])
           setExtracted(event.extracted ?? 0)
           setTotal(event.total ?? 0)
           setElapsedMs(event.elapsedMs)
           setSupported(event.supported ?? false)
         }
-      }
-
-      while (true) {
-        const { value, done } =
-          await reader.read()
-
-        if (done) break
-
-        buffer += decoder.decode(
-          value,
-          { stream: true },
-        )
-
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-
-        for (const line of lines) {
-          consume(line)
-        }
-      }
-
-      buffer += decoder.decode()
-
-      if (buffer.trim()) {
-        consume(buffer)
-      }
+      })
     } catch (runError) {
       setError(
         runError instanceof Error
@@ -510,7 +438,7 @@ export default function BenchmarkOcrPage() {
                     {examType || '—'}
                     {eye ? ` • ${eye}` : ''}
                     {' • '}
-                    {(file.size / 1024 / 1024).toFixed(2)} MB
+                    {formatFileSize(file.size)}
                   </span>
                 </div>
               </div>

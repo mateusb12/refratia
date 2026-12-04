@@ -48,7 +48,7 @@ func TestLocalIOLCannotBeOverwrittenByFallback(t *testing.T) {
 		},
 	}
 
-	resolved := localResolvedExamKeys(local)
+	resolved := localResolvedExamKeys(local, nil)
 	if !resolved["iol_calculation"] {
 		t.Fatal("IOL local completo não foi marcado como resolvido")
 	}
@@ -107,176 +107,31 @@ func TestCompleteLocalSpecularMicroscopyIsResolved(t *testing.T) {
 			},
 		},
 	}
-	if !localResolvedExamKeys(analysis)["specular_microscopy"] {
+	if !localResolvedExamKeys(analysis, nil)["specular_microscopy"] {
 		t.Fatal("microscopia especular completa não foi marcada como resolvida")
 	}
 }
 
-func TestStripLocallyResolvedExamsRemovesStaleInvalidExamWarning(t *testing.T) {
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"iol_calculation": map[string]any{
-				"source": []any{"BIO SRK-T AO.pdf"},
-			},
-			"oct_retina": map[string]any{
-				"source": []any{"oct.pdf"},
-			},
-		},
-		"extraction_notes": map[string]any{
-			"invalid_exams": []any{
-				map[string]any{
-					"exam":   "iol_calculation",
-					"reason": "payload não é um objeto",
-				},
-				map[string]any{
-					"exam":   "oct_retina",
-					"reason": "source ausente ou inválido",
-				},
-			},
-		},
+// Retinography is resolved locally only with OD and OS read for the same patient.
+func TestRetinographyLocalResolution(t *testing.T) {
+	eye := func(eye, patient, datetime string) map[string]any {
+		return map[string]any{"patient_id": patient, "eye": eye, "exam_datetime": datetime, "mode": "Retina"}
 	}
-
-	stripLocallyResolvedExams(
-		analysis,
-		map[string]bool{
-			"iol_calculation": true,
-		},
-	)
-
-	exams := analysis["exams"].(map[string]any)
-
-	if _, exists := exams["iol_calculation"]; exists {
-		t.Fatal("locally resolved IOL must be removed from fallback exams")
-	}
-
-	if _, exists := exams["oct_retina"]; !exists {
-		t.Fatal("unrelated fallback exam must remain untouched")
-	}
-
-	notes := analysis["extraction_notes"].(map[string]any)
-	invalid := notes["invalid_exams"].([]any)
-
-	if len(invalid) != 1 {
-		t.Fatalf(
-			"expected only unrelated warning to remain, got %#v",
-			invalid,
-		)
-	}
-
-	item := invalid[0].(map[string]any)
-
-	if item["exam"] != "oct_retina" {
-		t.Fatalf(
-			"stale IOL warning survived: %#v",
-			invalid,
-		)
-	}
-}
-
-func TestRetinographyLocalCompleteIsResolved(
-	t *testing.T,
-) {
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"fundus_retinography": map[string]any{
-				"id":             "PACIENTE TESTE",
-				"device_or_mode": "Retina",
-				"eyes": map[string]any{
-					"OD": map[string]any{
-						"patient_id":    "PACIENTE TESTE",
-						"eye":           "OD",
-						"exam_datetime": "2026-08-28 16:37:10",
-						"mode":          "Retina",
-					},
-					"OS": map[string]any{
-						"patient_id":    "PACIENTE TESTE",
-						"eye":           "OS",
-						"exam_datetime": "2026-08-28 16:37:38",
-						"mode":          "Retina",
-					},
-				},
-			},
-		},
-	}
-
-	if !retinographyLocalComplete(analysis) {
-		t.Fatal(
-			"retinografia OD+OS completa deveria ser considerada resolvida",
-		)
-	}
-
-	resolved := localResolvedExamKeys(analysis)
-
-	if !resolved["fundus_retinography"] {
-		t.Fatal(
-			"fundus_retinography local completo não foi marcado como resolvido",
-		)
-	}
-}
-
-func TestRetinographyLocalIncompleteEyeIsNotResolved(
-	t *testing.T,
-) {
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"fundus_retinography": map[string]any{
-				"id":             "PACIENTE TESTE",
-				"device_or_mode": "Retina",
-				"eyes": map[string]any{
-					"OD": map[string]any{
-						"patient_id":    "PACIENTE TESTE",
-						"eye":           "OD",
-						"exam_datetime": "2026-08-28 16:37:10",
-						"mode":          "Retina",
-					},
-				},
-			},
-		},
-	}
-
-	if retinographyLocalComplete(analysis) {
-		t.Fatal(
-			"retinografia apenas OD não deve ser considerada completa",
-		)
-	}
-
-	if localResolvedExamKeys(analysis)["fundus_retinography"] {
-		t.Fatal(
-			"fundus_retinography incompleto foi marcado como resolvido",
-		)
-	}
-}
-
-func TestRetinographyLocalRejectsIdentityDivergence(
-	t *testing.T,
-) {
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"fundus_retinography": map[string]any{
-				"id":             "PACIENTE TESTE",
-				"device_or_mode": "Retina",
-				"eyes": map[string]any{
-					"OD": map[string]any{
-						"patient_id":    "PACIENTE TESTE",
-						"eye":           "OD",
-						"exam_datetime": "2026-08-28 16:37:10",
-						"mode":          "Retina",
-					},
-					"OS": map[string]any{
-						"patient_id":    "OUTRO PACIENTE",
-						"eye":           "OS",
-						"exam_datetime": "2026-08-28 16:37:38",
-						"mode":          "Retina",
-					},
-				},
-			},
-		},
-	}
-
-	if retinographyLocalComplete(analysis) {
-		t.Fatal(
-			"divergência de identidade entre OD e OS não pode ser considerada completa",
-		)
+	od := eye("OD", "PACIENTE TESTE", "2026-08-28 16:37:10")
+	for name, tc := range map[string]struct {
+		eyes map[string]any
+		want bool
+	}{
+		"OD+OS":             {map[string]any{"OD": od, "OS": eye("OS", "PACIENTE TESTE", "2026-08-28 16:37:38")}, true},
+		"OD only":           {map[string]any{"OD": od}, false},
+		"identity diverges": {map[string]any{"OD": od, "OS": eye("OS", "OUTRO PACIENTE", "2026-08-28 16:37:38")}, false},
+	} {
+		analysis := map[string]any{"exams": map[string]any{"fundus_retinography": map[string]any{
+			"id": "PACIENTE TESTE", "device_or_mode": "Retina", "eyes": tc.eyes,
+		}}}
+		if got := localResolvedExamKeys(analysis, nil)["fundus_retinography"]; got != tc.want {
+			t.Errorf("%s: resolved = %v, want %v", name, got, tc.want)
+		}
 	}
 }
 
@@ -299,36 +154,25 @@ func TestSpecularMicroscopyAOPartialProducesODGap(
 		{
 			Metadata: FileMetadata{
 				Filename: "micro.jpg",
-				ExamType: "MICROSCOPIA_ESPECULAR",
+				ExamType: "specular_microscopy",
 				Eye:      "AO",
 			},
 		},
 	}
 
 	gaps :=
-		specularMicroscopyLocalGaps(
-			analysis,
-			files,
-		)
+		specularMicroscopyLocalGaps(analysis, files)
 
 	expected :=
 		"specular_microscopy.eyes.OD.cell_density_cells_per_mm2"
 
 	if len(gaps) != 1 ||
 		gaps[0] != expected {
-		t.Fatalf(
-			"esperava somente gap OD; recebeu %#v",
-			gaps,
-		)
+		t.Fatalf("esperava somente gap OD; recebeu %#v", gaps)
 	}
 
-	if localResolvedExamKeysForFiles(
-		analysis,
-		files,
-	)["specular_microscopy"] {
-		t.Fatal(
-			"AO com somente OS não pode estar resolvido",
-		)
+	if localResolvedExamKeys(analysis, files)["specular_microscopy"] {
+		t.Fatal("AO com somente OS não pode estar resolvido")
 	}
 }
 
@@ -354,111 +198,35 @@ func TestSpecularMicroscopyAOCompleteHasNoGaps(
 		{
 			Metadata: FileMetadata{
 				Filename: "micro.jpg",
-				ExamType: "MICROSCOPIA_ESPECULAR",
+				ExamType: "specular_microscopy",
 				Eye:      "AO",
 			},
 		},
 	}
 
 	if gaps :=
-		specularMicroscopyLocalGaps(
-			analysis,
-			files,
-		); len(gaps) != 0 {
-		t.Fatalf(
-			"AO completo não deveria ter gaps: %#v",
-			gaps,
-		)
+		specularMicroscopyLocalGaps(analysis, files); len(gaps) != 0 {
+		t.Fatalf("AO completo não deveria ter gaps: %#v", gaps)
 	}
 
-	if !localResolvedExamKeysForFiles(
-		analysis,
-		files,
-	)["specular_microscopy"] {
-		t.Fatal(
-			"AO com OD+OS deveria estar resolvido",
-		)
+	if !localResolvedExamKeys(analysis, files)["specular_microscopy"] {
+		t.Fatal("AO com OD+OS deveria estar resolvido")
 	}
 }
 
-func TestSpecularMicroscopyODOnlyCanBeComplete(
-	t *testing.T,
-) {
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"specular_microscopy": map[string]any{
-				"eyes": map[string]any{
-					"OD": map[string]any{
-						"cell_density_cells_per_mm2": 3312.0,
-					},
-				},
-			},
-		},
-	}
-
-	files := []UploadedFile{
-		{
-			Metadata: FileMetadata{
-				Filename: "micro-od.jpg",
-				ExamType: "MICROSCOPIA_ESPECULAR",
-				Eye:      "OD",
-			},
-		},
-	}
-
-	if gaps :=
-		specularMicroscopyLocalGaps(
-			analysis,
-			files,
-		); len(gaps) != 0 {
-		t.Fatalf(
-			"OD solicitado e presente deveria estar completo: %#v",
-			gaps,
-		)
-	}
-
-	if !localResolvedExamKeysForFiles(
-		analysis,
-		files,
-	)["specular_microscopy"] {
-		t.Fatal(
-			"OD-only solicitado deveria estar resolvido",
-		)
-	}
-}
-
-func TestSpecularMicroscopyOSOnlyCanBeComplete(
-	t *testing.T,
-) {
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"specular_microscopy": map[string]any{
-				"eyes": map[string]any{
-					"OS": map[string]any{
-						"cell_density_cells_per_mm2": 3366.0,
-					},
-				},
-			},
-		},
-	}
-
-	files := []UploadedFile{
-		{
-			Metadata: FileMetadata{
-				Filename: "micro-os.jpg",
-				ExamType: "MICROSCOPIA_ESPECULAR",
-				Eye:      "OS",
-			},
-		},
-	}
-
-	if !localResolvedExamKeysForFiles(
-		analysis,
-		files,
-	)["specular_microscopy"] {
-		t.Fatal(
-			"OS-only solicitado deveria estar resolvido",
-		)
+// A single-eye file is complete with only that eye read.
+func TestSpecularMicroscopySingleEyeCanBeComplete(t *testing.T) {
+	for _, eye := range []string{"OD", "OS"} {
+		analysis := map[string]any{"exams": map[string]any{"specular_microscopy": map[string]any{
+			"eyes": map[string]any{eye: map[string]any{"cell_density_cells_per_mm2": 3312.0}},
+		}}}
+		files := []UploadedFile{{Metadata: FileMetadata{Filename: "micro.jpg", ExamType: "specular_microscopy", Eye: eye}}}
+		if gaps := specularMicroscopyLocalGaps(analysis, files); len(gaps) != 0 {
+			t.Errorf("%s requested and present has gaps: %v", eye, gaps)
+		}
+		if !localResolvedExamKeys(analysis, files)["specular_microscopy"] {
+			t.Errorf("%s-only not resolved", eye)
+		}
 	}
 }
 
@@ -495,22 +263,30 @@ func TestSpecularMicroscopyPartialFileStaysInFallback(
 		{
 			Metadata: FileMetadata{
 				Filename: filename,
-				ExamType: "MICROSCOPIA_ESPECULAR",
+				ExamType: "specular_microscopy",
 				Eye:      "AO",
 			},
 		},
 	}
 
 	fallback :=
-		localFallbackFiles(
-			analysis,
-			files,
-		)
+		localFallbackFiles(analysis, files)
 
 	if len(fallback) != 1 {
 		t.Fatalf(
 			"arquivo AO parcial precisa permanecer no fallback; recebeu %d",
 			len(fallback),
 		)
+	}
+}
+
+func TestSpecularFileDeclaredByContractKeyExpectsItsEyes(t *testing.T) {
+	declared := UploadedFile{Metadata: FileMetadata{Filename: "micro.jpg", ExamType: "specular_microscopy", Eye: "OD"}}
+	if eyes := specularMicroscopyFileExpectedEyes(declared); len(eyes) != 1 || eyes[0] != "OD" {
+		t.Fatalf("expected eyes = %v, want [OD]", eyes)
+	}
+	both := UploadedFile{Metadata: FileMetadata{Filename: "micro.jpg", ExamType: "specular_microscopy", Eye: "AO"}}
+	if eyes := specularMicroscopyFileExpectedEyes(both); len(eyes) != 2 {
+		t.Fatalf("expected eyes of an AO file = %v, want [OD OS]", eyes)
 	}
 }

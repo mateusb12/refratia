@@ -3,57 +3,12 @@ package intake
 import (
 	"os"
 	"path/filepath"
+	"refratia/backend/src/features/fileIdentification/extractionfields"
+	"refratia/backend/src/shared/config"
 	"testing"
 )
 
 func ptr[T any](v T) *T { return &v }
-
-func TestParsePrintedTimestampUsesDeviceOrder(t *testing.T) {
-	cases := []struct{ raw, order, want string }{
-		{"11/06/2026 09:56:02", "MDY", "2026-11-06 09:56:02"},  // Pentacam
-		{"06/11/26 - 10:17", "DMY", "2026-11-06 10:17"},        // EyeSuite
-		{"06/NOV/2026 09:55:59", "DMY", "2026-11-06 09:55:59"}, // NIDEK
-		{"LS900 06/11/2026 - 1", "DMY", "2026-11-06"},
-	}
-	for _, c := range cases {
-		if got, ok := parsePrintedTimestamp(c.raw, c.order); !ok || got != c.want {
-			t.Errorf("%q %s = %q %v, want %q", c.raw, c.order, got, ok, c.want)
-		}
-	}
-	if _, ok := parsePrintedTimestamp("31/02/2026", "DMY"); ok {
-		t.Error("impossible date accepted")
-	}
-}
-
-// Regression: a lensmeter slip printed "2017-08-28 14:36" was stored as
-// 2028-08-17 (its tail "17-08-28" read as day-month-year), a future date.
-func TestParsePrintedTimestampReadsISODatesYearFirst(t *testing.T) {
-	cases := []struct{ raw, order, want string }{
-		{"2017-08-28 14:36", "DMY", "2017-08-28 14:36"},
-		{"2017-08-28 14:36", "MDY", "2017-08-28 14:36"},
-		{"LENSMETER 2017-08-28", "DMY", "2017-08-28"},
-		{"2026-11-24", "MDY", "2026-11-24"},
-	}
-	for _, c := range cases {
-		if got, ok := parsePrintedTimestamp(c.raw, c.order); !ok || got != c.want {
-			t.Errorf("%q %s = %q %v, want %q", c.raw, c.order, got, ok, c.want)
-		}
-	}
-	if got, ok := parsePrintedTimestamp("2017-02-30", "DMY"); ok {
-		t.Errorf("impossible ISO date accepted as %q", got)
-	}
-}
-
-func TestClaudeVisionModelDefaultsToSonnetAndIsConfigurable(t *testing.T) {
-	t.Setenv("CLAUDE_VISION_MODEL", "")
-	if got := claudeVisionModel(); got != "claude-sonnet-5-5" {
-		t.Errorf("default model = %q", got)
-	}
-	t.Setenv("CLAUDE_VISION_MODEL", "claude-opus-5-5")
-	if got := claudeVisionModel(); got != "claude-opus-5-5" {
-		t.Errorf("override = %q", got)
-	}
-}
 
 func TestMergeClaudeResultMapsValidatesAndKeepsDash(t *testing.T) {
 	analysis := map[string]any{}
@@ -152,51 +107,67 @@ func TestMergeClaudeResultStoresSigned4mmComaPerEye(t *testing.T) {
 	}
 }
 
-func TestClaudeVisionRejectsUnapprovedDocuments(t *testing.T) {
-	dir := t.TempDir()
-	os.MkdirAll(filepath.Join(dir, "_anon-review", "p"), 0o755)
-	os.MkdirAll(filepath.Join(dir, "p", "anonymized"), 0o755)
-	os.WriteFile(filepath.Join(dir, "p", "anonymized", "A_OD.pdf"), []byte("anonymized"), 0o644)
-	os.WriteFile(filepath.Join(dir, "p", "anonymized", "B_OD.pdf"), []byte("needs review"), 0o644)
-	os.WriteFile(filepath.Join(dir, "p", "anonymized", "C_OD.pdf"), []byte("auto ok, not reviewed"), 0o644)
-	os.WriteFile(filepath.Join(dir, "_anon-review", "p", "report.json"), []byte(`[{"output":"x/A_OD.pdf","status":"APPROVED"},{"output":"x/B_OD.pdf","status":"NEEDS_REVIEW"},{"output":"x/C_OD.pdf","status":"OK"}]`), 0o644)
-	fixture := filepath.Join(dir, "fixture.json")
+func TestClaudeVisionRejectsDocumentsNotAnonymizedLocally(t *testing.T) {
+	fixture := filepath.Join(t.TempDir(), "fixture.json")
 	os.WriteFile(fixture, []byte(`{"files":{}}`), 0o644)
-	t.Setenv("CLAUDE_VISION_APPROVED_DIR", dir)
-	t.Setenv("CLAUDE_VISION_FIXTURE", fixture)
-
-	for _, data := range []string{"needs review", "auto ok, not reviewed", "original identifiable"} {
-		file := UploadedFile{Data: []byte(data), Metadata: FileMetadata{Filename: "x.pdf", SHA256: sha256Hex([]byte(data)), ExamType: "pentacam_corneal_tomography", Eye: "OD"}}
-		if _, err := extractPatientClaude(t.Context(), []UploadedFile{file}, nil, ""); err == nil {
-			t.Errorf("%q accepted", data)
+	claude := config.Claude{Fixture: fixture, Model: "claude-sonnet-5-5"}
+	status := claudeVisionStatus(claude)
+	for name, file := range map[string]UploadedFile{
+		"original upload":       {Data: []byte("original"), Metadata: FileMetadata{Filename: "x.pdf", ContentType: "application/pdf", ExamType: "pentacam_corneal_tomography", Eye: "OD"}},
+		"anonymized, not a PDF": {Data: []byte("img"), Anonymized: true, Metadata: FileMetadata{Filename: "x.jpg", ContentType: "image/jpeg", ExamType: "pentacam_corneal_tomography", Eye: "OD"}},
+	} {
+		if _, err := extractPatientClaude(t.Context(), claude, status, []UploadedFile{file}, nil, ""); err == nil {
+			t.Errorf("%s accepted", name)
 		}
-	}
-	if approved, _ := approvedAnonymizedFiles(); len(approved) != 1 || approved[sha256Hex([]byte("anonymized"))] == "" {
-		t.Errorf("approved = %v", approved)
 	}
 }
 
 func TestClaudePatientIdentityTypedOrLocal(t *testing.T) {
-	identity, source, err := claudePatientIdentity(t.Context(), nil, LocalIdentity{FullName: "Ana Lima", BirthDate: "1970-01-02"})
+	identity, source, _, err := claudePatientIdentity(t.Context(), nil, LocalIdentity{FullName: "Ana Lima", BirthDate: "1970-01-02"})
 	if err != nil || source == "" || identity["patient"].(map[string]any)["full_name"] != "Ana Lima" {
 		t.Fatalf("typed identity = %v %q %v", identity, source, err)
 	}
 	// Nothing typed and no readable EyeSuite: blocked, never an empty identity.
 	unreadable := UploadedFile{Data: []byte("not a pdf"), Metadata: FileMetadata{Filename: "e.pdf", ExamType: "iol_calculation", Eye: "AO"}}
-	if _, _, err := claudePatientIdentity(t.Context(), []UploadedFile{unreadable}, LocalIdentity{}); err == nil {
+	if _, _, _, err := claudePatientIdentity(t.Context(), []UploadedFile{unreadable}, LocalIdentity{}); err == nil {
 		t.Fatal("unreadable EyeSuite accepted without a typed identity")
 	}
 }
 
+// Tokens are totalled across documents; only a known model in live mode costs
+// money (the price table itself is configuration, not asserted here).
 func TestClaudeUsageSummaryCost(t *testing.T) {
 	results := []claudeFileResult{{}, {}}
 	results[0].Usage.InputTokens, results[0].Usage.OutputTokens = 600_000, 100_000
 	results[1].Usage.InputTokens, results[1].Usage.CacheReadInputTokens = 400_000, 1_000_000
-	// sonnet 5.5: 1M input × $2 + 100k output × $10 + 1M cache read × $0.10 = $3.10
-	if cost := claudeUsageSummary("claude-sonnet-5-5", "live", results)["cost_usd"].(float64); cost < 3.0999 || cost > 3.1001 {
-		t.Fatalf("cost = %v", cost)
+	live := claudeUsageSummary("claude-sonnet-5-5", "live", results)
+	if live["input_tokens"] != int64(1_000_000) || live["output_tokens"] != int64(100_000) || live["cache_read_input_tokens"] != int64(1_000_000) || live["documents"] != 2 {
+		t.Fatalf("token totals: %v", live)
+	}
+	if cost, _ := live["cost_usd"].(float64); live["priced"] != true || cost <= 0 {
+		t.Fatalf("known model not priced: %v", live)
+	}
+	if more := claudeUsageSummary("claude-sonnet-5-5", "live", append(results, results[0]))["cost_usd"].(float64); more <= live["cost_usd"].(float64) {
+		t.Fatalf("an extra document did not cost more: %v", more)
 	}
 	if summary := claudeUsageSummary("unknown-model", "live", results); summary["priced"] != false || summary["cost_usd"] != nil {
 		t.Fatalf("unknown model priced: %v", summary)
+	}
+	if summary := claudeUsageSummary("claude-sonnet-5-5", "fixture", results); summary["cost_usd"] != 0.0 {
+		t.Fatalf("replayed fixture charged: %v", summary)
+	}
+}
+
+// Every field Claude may be asked for has a hint in the exam spec.
+func TestClaudeHintsCoverEverySpecField(t *testing.T) {
+	for key, spec := range examSpecs {
+		if spec.claudeHints == nil {
+			continue
+		}
+		for _, field := range extractionfields.Fields(key) {
+			if spec.claudeHints[field.Name] == "" {
+				t.Errorf("%s.%s has no Claude hint", key, field.Name)
+			}
+		}
 	}
 }

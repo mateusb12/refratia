@@ -10,7 +10,7 @@ func TestValidateTouchedEyesDropsInvalidAndRecords(t *testing.T) {
 	}}
 	file := UploadedFile{}
 	file.Metadata.SHA256 = "abcdef0123456789"
-	validateTouchedEyes(analysis, file, before)
+	validateTouchedEyes(analysis, file, before, nil)
 
 	od := analysis["exams"].(map[string]any)["refractometry"].(map[string]any)["eyes"].(map[string]any)["OD"].(map[string]any)
 	if _, ok := od["axis_deg"]; ok {

@@ -19,7 +19,7 @@ import (
 
 // DateOrder is the day/month order the Pentacam prints (MM/DD/YYYY). It is
 // device knowledge, so the consumer never has to guess it from the string.
-const DateOrder = "MDY"
+const DateOrder = examdate.MDY
 
 type Identity struct {
 	FullName     string
@@ -390,37 +390,15 @@ func readTextBox(ctx context.Context, img image.Image, rect image.Rectangle, whi
 	if rect.Empty() {
 		return ""
 	}
-	cell := frameWithMargin(stripBoxBorder(darkOnLight(ocr.PrepareGray(img, rect, 1, 0))), 12)
-	cellPNG, err := ocr.EncodePNG(cell)
-	if err != nil {
-		return ""
-	}
+	cell := ocr.FrameWithMargin(stripBoxBorder(ocr.DarkOnLight(ocr.PrepareGray(img, rect, 1, 0))), 12)
 	votes := map[string]int{}
-	for _, scale := range []int{2, 3} {
-		for _, threshold := range []uint8{0, 150} {
-			var encoded []byte
-			if threshold == 0 {
-				gray := ocr.PrepareGray(cell, cell.Bounds(), scale, 0)
-				ocr.AutoContrast(gray)
-				encoded, err = ocr.EncodePNG(gray)
-			} else {
-				encoded, err = pentacamBinaryUpscale(cellPNG, scale, threshold)
-			}
-			if err != nil {
-				continue
-			}
-			for _, psm := range []int{7, 13} {
-				text, err := ocr.RunTesseractText(ctx, encoded, psm, whitelist)
-				if err != nil {
-					continue
-				}
-				text = normalize(text)
-				if text != "" {
-					votes[text]++
-				}
-			}
+	modes := []ocr.Variant{{PSM: 7, Whitelist: whitelist}, {PSM: 13, Whitelist: whitelist}}
+	ocr.ReadVariants(ctx, cell, cell.Bounds(), cellVariants([]int{2, 3}, modes), func(_ ocr.Variant, text string) bool {
+		if text = normalize(text); text != "" {
+			votes[text]++
 		}
-	}
+		return true
+	})
 	// Readings differ only in where the OCR puts the spaces; they vote as one
 	// text (spaces removed) and the commonest spelling, preferring more spaces,
 	// is reported.

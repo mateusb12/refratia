@@ -16,42 +16,24 @@ type Stream struct {
 	live    *liveRun // analyze: every event is also kept for reconnects
 }
 
-func NewStream(
-	responseWriter http.ResponseWriter,
-) (*Stream, bool) {
+func NewStream(responseWriter http.ResponseWriter) (*Stream, bool) {
 	flusher, ok := responseWriter.(http.Flusher)
 	if !ok {
 		return nil, false
 	}
-
-	responseWriter.Header().Set(
-		"Content-Type",
-		"application/x-ndjson; charset=utf-8",
-	)
-
-	responseWriter.Header().Set(
-		"Cache-Control",
-		"no-cache, no-store",
-	)
-
-	responseWriter.Header().Set(
-		"X-Accel-Buffering",
-		"no",
-	)
-
-	return &Stream{
-		encoder: json.NewEncoder(responseWriter),
-		flusher: flusher,
-	}, true
+	responseWriter.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	responseWriter.Header().Set("Cache-Control", "no-cache, no-store")
+	responseWriter.Header().Set("X-Accel-Buffering", "no")
+	return &Stream{encoder: json.NewEncoder(responseWriter), flusher: flusher}, true
 }
 
-func (stream *Stream) Emit(
-	event progress.Event,
-) {
+// Emit writes event; it is a progress.Reporter. Overall progress never goes
+// backwards.
+func (stream *Stream) Emit(event progress.Event) {
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 
-	if event.Type == "progress" {
+	if event.Type == progress.EventProgress {
 		if event.Percent < stream.last {
 			event.Percent = stream.last
 		} else {
@@ -60,8 +42,20 @@ func (stream *Stream) Emit(
 	}
 
 	stream.live.add(event)
+	stream.send(event)
+}
+
+// Send writes one NDJSON line of any shape (a route with its own event type);
+// unlike Emit it keeps no progress floor and no reconnect history.
+func (stream *Stream) Send(value any) {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	stream.send(value)
+}
+
+func (stream *Stream) send(value any) {
 	// After the browser leaves, writes fail and the run goes on.
-	_ = stream.encoder.Encode(event)
+	_ = stream.encoder.Encode(value)
 	stream.flusher.Flush()
 }
 
@@ -72,31 +66,13 @@ func (stream *Stream) Attach(run *Run) {
 		return
 	}
 	stream.live = run.live
-	stream.Emit(progress.Event{Type: "run", Payload: map[string]any{"runId": run.runID}})
+	stream.Emit(progress.Event{Type: progress.EventRun, Payload: map[string]any{"runId": run.runID}})
 }
 
-func (stream *Stream) Report(
-	event progress.Event,
-) {
-	stream.Emit(event)
+func (stream *Stream) WriteError(status int, message string) {
+	stream.Emit(progress.Event{Type: progress.EventError, Status: status, Message: message})
 }
 
-func (stream *Stream) WriteError(
-	status int,
-	message string,
-) {
-	stream.Emit(progress.Event{
-		Type:    "error",
-		Status:  status,
-		Message: message,
-	})
-}
-
-func (stream *Stream) WriteResult(
-	payload any,
-) {
-	stream.Emit(progress.Event{
-		Type:    "result",
-		Payload: payload,
-	})
+func (stream *Stream) WriteResult(payload any) {
+	stream.Emit(progress.Event{Type: progress.EventResult, Payload: payload})
 }

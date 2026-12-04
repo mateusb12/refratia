@@ -2,9 +2,10 @@ package pentacam
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 func TestParsePentacamFieldNumberRequiresPrintedDecimal(t *testing.T) {
@@ -15,13 +16,6 @@ func TestParsePentacamFieldNumberRequiresPrintedDecimal(t *testing.T) {
 	got, ok := parsePentacamFieldNumber("K1 43.5D", `\bk1\b`, true)
 	if !ok || got != 43.5 {
 		t.Fatalf("decimal impresso deveria ser aceito: %v %v", got, ok)
-	}
-}
-
-func TestPentacamFocusedTKCDash(t *testing.T) {
-	got, st := pentacamFocusedTKC([]string{"CKI 1.01   TKC: —"})
-	if st != "valid" || got != "—" {
-		t.Fatalf("TKC inesperado: %#v %v", got, st)
 	}
 }
 
@@ -38,23 +32,7 @@ func TestParsePentacamZ31RecoversOCRWithoutDecimal(t *testing.T) {
 }
 
 func TestExtractPDFMariaGoreteODRecoversVisibleFields(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	fixturePath := os.Getenv("PENTACAM_FIXTURE")
-	if fixturePath == "" {
-		fixturePath = "../../../../../frontend/data/maria-gorete/PENTACAM OD MARIA GORETE.pdf"
-	}
-
-	data, errorValue := os.ReadFile(fixturePath)
-	if errorValue != nil {
-		t.Fatal(errorValue)
-	}
-
-	exam, errorValue := ExtractPDF(context.Background(), data)
-	if errorValue != nil {
-		t.Fatal(errorValue)
-	}
+	exam := cachedExtractPDF(t, testcorpus.Path(t, "maria-gorete/PENTACAM OD MARIA GORETE.pdf"))
 
 	assertPentacamFieldValue(t, exam, "pachymetry", "thinnest_um", 531)
 	assertPentacamFieldValue(t, exam, "belin_ambrosio", "d", 1.05)
@@ -63,15 +41,7 @@ func TestExtractPDFMariaGoreteODRecoversVisibleFields(t *testing.T) {
 }
 
 func TestDetectEyeMariaGoreteOE(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	data, errorValue := os.ReadFile(
-		"../../../../../frontend/data/maria-gorete/PENTACAM OE MARIA GORETE.pdf",
-	)
-	if errorValue != nil {
-		t.Fatal(errorValue)
-	}
+	data := testcorpus.Read(t, "maria-gorete/PENTACAM OE MARIA GORETE.pdf")
 
 	eye, errorValue := DetectEye(context.Background(), data)
 	if errorValue != nil {
@@ -83,20 +53,7 @@ func TestDetectEyeMariaGoreteOE(t *testing.T) {
 }
 
 func TestExtractPDFMariaGoreteOERecoversRequiredFields(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	data, errorValue := os.ReadFile(
-		"../../../../../frontend/data/maria-gorete/PENTACAM OE MARIA GORETE.pdf",
-	)
-	if errorValue != nil {
-		t.Fatal(errorValue)
-	}
-
-	exam, errorValue := ExtractPDF(context.Background(), data)
-	if errorValue != nil {
-		t.Fatal(errorValue)
-	}
+	exam := cachedExtractPDF(t, testcorpus.Path(t, "maria-gorete/PENTACAM OE MARIA GORETE.pdf"))
 
 	missing := []string{}
 	requiredPaths := [][]string{
@@ -118,7 +75,7 @@ func TestExtractPDFMariaGoreteOERecoversRequiredFields(t *testing.T) {
 		{"cataract_preop", "total_corneal_z40_6mm_um"},
 	}
 	for _, path := range requiredPaths {
-		if !hasNumberAtAnyPath(exam, path) {
+		if _, ok := numberAtPath(exam, path); !ok {
 			missing = append(missing, strings.Join(path, "."))
 		}
 	}
@@ -128,15 +85,12 @@ func TestExtractPDFMariaGoreteOERecoversRequiredFields(t *testing.T) {
 }
 
 func TestExtractPDFCresoAversaRecoversCriticalFieldsForBothEyes(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
 	cases := []struct {
 		filename string
 		expected map[string]float64
 	}{
 		{
-			filename: "../../../../../frontend/data/creso-aversa/PENTACAM CRESO AVERSA OD .pdf",
+			filename: "creso-aversa/PENTACAM CRESO AVERSA OD .pdf",
 			expected: map[string]float64{
 				"anterior_cornea.k1_d":                                43.9,
 				"anterior_cornea.k2_d":                                45.1,
@@ -157,7 +111,7 @@ func TestExtractPDFCresoAversaRecoversCriticalFieldsForBothEyes(t *testing.T) {
 			},
 		},
 		{
-			filename: "../../../../../frontend/data/creso-aversa/PENTACAM CRESO AVERSA OS .pdf",
+			filename: "creso-aversa/PENTACAM CRESO AVERSA OS .pdf",
 			expected: map[string]float64{
 				"belin_ambrosio.d":                        0.98,
 				"belin_ambrosio.art_max":                  444,
@@ -171,41 +125,24 @@ func TestExtractPDFCresoAversaRecoversCriticalFieldsForBothEyes(t *testing.T) {
 	}
 
 	for _, testCase := range cases {
-		data, err := os.ReadFile(testCase.filename)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		exam, err := ExtractPDF(context.Background(), data)
-		if err != nil {
-			t.Fatal(err)
-		}
+		exam := cachedExtractPDF(t, testcorpus.Path(t, testCase.filename))
 
 		for path, expected := range testCase.expected {
 			parts := strings.Split(path, ".")
-			if !hasNumberAtAnyPath(exam, parts) {
+			actual, ok := numberAtPath(exam, parts)
+			if !ok {
 				t.Errorf("%s: expected %s=%v, got missing", testCase.filename, path, expected)
 				continue
 			}
-
-			actual := numberAtPath(exam, parts)
 			if actual != expected {
 				t.Errorf("%s: expected %s=%v, got %v", testCase.filename, path, expected, actual)
 			}
 		}
 
-		if testCase.filename == "../../../../../frontend/data/creso-aversa/PENTACAM CRESO AVERSA OD .pdf" {
-			topometric := exam["topometric_indices_8mm"].(map[string]any)
-			if got := topometric["tkc"]; got != nil {
-				t.Errorf("%s: expected topometric_indices_8mm.tkc=—, got %#v", testCase.filename, got)
-			}
-		}
-
-		if testCase.filename == "../../../../../frontend/data/creso-aversa/PENTACAM CRESO AVERSA OS .pdf" {
-			topometric := exam["topometric_indices_8mm"].(map[string]any)
-			if got := topometric["tkc"]; got != nil {
-				t.Errorf("%s: expected topometric_indices_8mm.tkc=—, got %#v", testCase.filename, got)
-			}
+		// Both eyes print a dash: no classification, no value.
+		topometric := exam["topometric_indices_8mm"].(map[string]any)
+		if got := topometric["tkc"]; got != nil {
+			t.Errorf("%s: expected topometric_indices_8mm.tkc=—, got %#v", testCase.filename, got)
 		}
 	}
 }
@@ -224,15 +161,15 @@ func assertPentacamFieldValue(t *testing.T, exam map[string]any, section, field 
 	}
 }
 
-func numberAtPath(root map[string]any, path []string) float64 {
+func numberAtPath(root map[string]any, path []string) (float64, bool) {
 	var current any = root
 	for _, key := range path {
 		values, ok := current.(map[string]any)
 		if !ok {
-			return 0
+			return 0, false
 		}
 		current = values[key]
 	}
-	value, _ := current.(float64)
-	return value
+	value, ok := current.(float64)
+	return value, ok
 }

@@ -1,69 +1,73 @@
 package exams
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"refratia/backend/src/features/persistence/cases"
 	patientfeature "refratia/backend/src/features/persistence/patient"
-	"refratia/backend/src/shared/database"
+	"refratia/backend/src/shared/caselayout"
+	"refratia/backend/src/shared/examtype"
 	"refratia/backend/src/shared/fileStorage"
 	"refratia/backend/src/shared/httpresponse"
 )
 
-// examTypeKeys maps the intake label vocabulary to the exam_type stored in SQL
-// (contract C1). Unknown or missing never becomes ”.
-var examTypeKeys = map[string]string{
-	"PENTACAM":              "pentacam_corneal_tomography",
-	"EYESUITE":              "iol_calculation",
-	"AUTO":                  "refractometry",
-	"MICROSCOPIA_ESPECULAR": "specular_microscopy",
-	"RETINA":                "fundus_retinography",
-	"OCT":                   "oct_retina",
-	"ANTSEG":                "anterior_segment_photo",
-	"TOPO":                  "corneal_topography_other",
+// Exam is one (document, eye) of a case: the searchable metadata and the
+// pointer to the file in Garage. The exam contents never live in PostgreSQL.
+type Exam struct {
+	ID          uint   `gorm:"primaryKey"`
+	PatientID   *uint  `gorm:"index"`
+	CaseID      string `gorm:"not null;index"`
+	PatientName string `gorm:"not null;index"`
+	Filename    string `gorm:"not null"`
+	ExamType    string `gorm:"not null;default:'unclassified';index"`
+	Eye         string `gorm:"not null;default:'';index;uniqueIndex:idx_exams_object_eye,priority:2"`
+	ContentType string `gorm:"not null"`
+	Bucket      string `gorm:"not null"`
+	ObjectKey   string `gorm:"not null;uniqueIndex:idx_exams_object_eye,priority:1"`
+	Size        int64  `gorm:"not null"`
+	Referenced  bool   `gorm:"not null;index"`
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
-// outOfProtocolExamKeys are persisted as-is (rows outside the protocol).
-var outOfProtocolExamKeys = map[string]bool{"anterior_segment_photo": true, "corneal_topography_other": true}
-
-func TypeKey(label string) string {
-	if key, ok := examTypeKeys[label]; ok {
-		return key
+// Migrate creates/updates the exams table. One row per (document, eye): the
+// former UNIQUE(object_key) is replaced by UNIQUE(object_key, eye).
+func Migrate(db *gorm.DB) error {
+	if err := db.Exec(`DROP INDEX IF EXISTS idx_exams_object_key`).Error; err != nil {
+		return err
 	}
-	if patientfeature.IsOfficialExamKey(label) || outOfProtocolExamKeys[label] {
-		return label
+	if err := db.AutoMigrate(&Exam{}); err != nil {
+		return err
 	}
-	return "unclassified"
+	return db.Exec(`UPDATE exams SET exam_type = ? WHERE exam_type = ''`, Unclassified).Error
 }
 
-// Eyes expands a document eye into the eyes it holds: AO documents are
-// binocular and produce one row per eye (contract C1).
-func Eyes(eye string) []string {
-	switch strings.ToUpper(strings.TrimSpace(eye)) {
-	case "AO":
-		return []string{"OD", "OS"}
-	case "OE":
-		return []string{"OS"}
-	default:
-		return []string{strings.ToUpper(strings.TrimSpace(eye))}
+// Unclassified is the exam_type of a document of no known exam (e.g. one
+// uploaded by hand without a type); exam_type is never "".
+const Unclassified = "unclassified"
+
+// TypeKey is the exam_type stored for a filename label or contract key.
+func TypeKey(value string) string {
+	if exam, ok := examtype.Resolve(value); ok {
+		return exam.Key
 	}
+	return Unclassified
 }
 
 // UpsertRows writes one row per (document, eye), idempotent on
-// UNIQUE(object_key, eye).
-func UpsertRows(transaction *gorm.DB, rows []database.Exam) error {
+// UNIQUE(object_key, eye). created_at (the /api/exams lastModified) keeps the
+// first confirm: a re-confirm of the same document does not move it.
+func UpsertRows(transaction *gorm.DB, rows []Exam) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -71,7 +75,7 @@ func UpsertRows(transaction *gorm.DB, rows []database.Exam) error {
 		Columns: []clause.Column{{Name: "object_key"}, {Name: "eye"}},
 		DoUpdates: clause.AssignmentColumns([]string{
 			"patient_id", "case_id", "patient_name", "filename", "exam_type",
-			"content_type", "bucket", "size", "referenced", "updated_at",
+			"content_type", "bucket", "size", "referenced",
 		}),
 	}).Create(&rows).Error
 }
@@ -81,7 +85,7 @@ func (handler Handler) ServeConfirm(responseWriter http.ResponseWriter, request 
 		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if !authorizeExamMutation(responseWriter, request) {
+	if !httpresponse.RequireWriteToken(responseWriter, request, handler.WriteToken) {
 		return
 	}
 
@@ -91,39 +95,24 @@ func (handler Handler) ServeConfirm(responseWriter http.ResponseWriter, request 
 		Filename    string `json:"filename"`
 		ContentType string `json:"contentType"`
 		Size        int64  `json:"size"`
-		ExamType    string `json:"examType"`
-		Eye         string `json:"eye"`
 	}
-	if decodeError := json.NewDecoder(io.LimitReader(request.Body, 64<<10)).Decode(&payload); decodeError != nil {
+	if decodeError := json.NewDecoder(io.LimitReader(request.Body, httpresponse.MaxRequestBody)).Decode(&payload); decodeError != nil {
 		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "payload inválido")
 		return
 	}
-	if !cases.ValidID(payload.CaseID) || !validExamObjectPath(payload.CaseID, payload.Path) {
+	if !caselayout.ValidCaseID(payload.CaseID) || !caselayout.IsCaseObject(payload.CaseID, payload.Path) {
 		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "arquivo inválido")
 		return
 	}
 
-	client, storageError := fileStorage.New(request.Context())
-	if storageError != nil {
-		httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "storage indisponível")
-		return
-	}
-	bucket := os.Getenv("BUCKET_NAME")
-	head, headError := client.HeadObject(request.Context(), &s3.HeadObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(payload.Path),
-	})
+	store := handler.Storage
+	head, headError := store.Head(request.Context(), payload.Path)
 	if headError != nil {
 		httpresponse.WriteError(responseWriter, http.StatusNotFound, "arquivo não encontrado no Garage")
 		return
 	}
 
-	if handler.Database == nil {
-		httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "banco de dados indisponível")
-		return
-	}
-
-	var existing database.Exam
+	var existing Exam
 	lookup := handler.Database.Where("object_key = ?", payload.Path).First(&existing)
 	if lookup.Error == nil {
 		writeExamJSON(responseWriter, existing)
@@ -143,11 +132,11 @@ func (handler Handler) ServeConfirm(responseWriter http.ResponseWriter, request 
 			httpresponse.WriteError(responseWriter, status, message+"; arquivo mantido")
 			return
 		}
-		fileStorage.CleanupObjects(request.Context(), client, []string{payload.Path})
+		store.Cleanup(request.Context(), []string{payload.Path})
 		httpresponse.WriteError(responseWriter, status, message+"; arquivo revertido")
 	}
 
-	metadata, manifestErr := examMetadataFromManifest(request, client, bucket, payload.CaseID, payload.Path)
+	metadata, manifestErr := examMetadataFromManifest(request.Context(), store, payload.CaseID, payload.Path)
 	if manifestErr != nil {
 		if fileStorage.IsNotFound(manifestErr) {
 			revert(http.StatusNotFound, "caso não encontrado")
@@ -158,19 +147,14 @@ func (handler Handler) ServeConfirm(responseWriter http.ResponseWriter, request 
 		return
 	}
 	referenced = metadata.referenced
-	// Identidade validada antes de qualquer escrita em SQL.
 	if _, _, _, identityErr := patientfeature.IdentityFromAnalysis(metadata.analysis); identityErr != nil {
 		revert(http.StatusUnprocessableEntity, "paciente do caso sem nome ou data de nascimento confiáveis")
 		return
 	}
 
+	// A hand-uploaded (unreferenced) document has no exam and no eye: the
+	// page lists it as "Não processado".
 	examType, eye := metadata.examType, metadata.eye
-	if !metadata.referenced {
-		if patientfeature.IsOfficialExamKey(payload.ExamType) || outOfProtocolExamKeys[payload.ExamType] {
-			examType = payload.ExamType
-		}
-		eye = strings.ToUpper(strings.TrimSpace(payload.Eye))
-	}
 	filename := filepath.Base(strings.TrimSpace(payload.Filename))
 	if filename == "." || filename == "" {
 		filename = filepath.Base(payload.Path)
@@ -184,14 +168,14 @@ func (handler Handler) ServeConfirm(responseWriter http.ResponseWriter, request 
 		contentType = aws.ToString(head.ContentType)
 	}
 
-	var records []database.Exam
+	var records []Exam
 	transactionError := handler.Database.Transaction(func(transaction *gorm.DB) error {
 		patient, upsertError := patientfeature.UpsertFromAnalysis(transaction, metadata.analysis, payload.CaseID)
 		if upsertError != nil {
 			return upsertError
 		}
-		for _, rowEye := range Eyes(eye) {
-			records = append(records, database.Exam{
+		for _, rowEye := range examtype.DocumentEyes(eye) {
+			records = append(records, Exam{
 				CaseID:      payload.CaseID,
 				PatientID:   &patient.ID,
 				PatientName: metadata.patientName,
@@ -199,7 +183,7 @@ func (handler Handler) ServeConfirm(responseWriter http.ResponseWriter, request 
 				ExamType:    TypeKey(examType),
 				Eye:         rowEye,
 				ContentType: contentType,
-				Bucket:      bucket,
+				Bucket:      store.Bucket,
 				ObjectKey:   payload.Path,
 				Size:        size,
 				Referenced:  metadata.referenced,
@@ -219,13 +203,6 @@ func (handler Handler) ServeConfirm(responseWriter http.ResponseWriter, request 
 	writeExamJSON(responseWriter, records[0])
 }
 
-func (handler Handler) deleteExamRecord(objectKey, bucket string) error {
-	if handler.Database == nil {
-		return fmt.Errorf("database is not initialized")
-	}
-	return handler.Database.Where("object_key = ? AND bucket = ?", objectKey, bucket).Delete(&database.Exam{}).Error
-}
-
 type manifestExamMetadata struct {
 	patientName string
 	examType    string
@@ -234,46 +211,32 @@ type manifestExamMetadata struct {
 	analysis    map[string]any
 }
 
-func examMetadataFromManifest(
-	request *http.Request,
-	client fileStorage.Repository,
-	bucket string,
-	caseID string,
-	path string,
-) (manifestExamMetadata, error) {
-	result := manifestExamMetadata{}
-	analysis, _, manifestError := loadExamManifest(request.Context(), client, bucket, caseID)
-	if manifestError != nil {
-		return result, manifestError
+func examMetadataFromManifest(ctx context.Context, store *fileStorage.Repository, caseID, path string) (manifestExamMetadata, error) {
+	analysis, err := caselayout.LoadMarker(ctx, store, caseID)
+	if err != nil {
+		return manifestExamMetadata{}, err
 	}
-	result.analysis = analysis
+	result := manifestExamMetadata{analysis: analysis}
 	if patient, ok := analysis["patient"].(map[string]any); ok {
-		result.patientName = readExamMetadata(patient, "full_name")
+		result.patientName, _ = patient["full_name"].(string)
 	}
 	ClassifySourceFiles(analysis)
-	if sourceFiles, ok := analysis["source_files"].([]any); ok {
-		for _, raw := range sourceFiles {
-			file, ok := raw.(map[string]any)
-			if !ok || readExamMetadata(file, "path") != path {
-				continue
-			}
-			result.examType = readExamMetadata(file, "exam")
-			result.eye = readExamMetadata(file, "eye")
-			result.referenced = true
-			return result, nil
+	sourceFiles, _ := analysis["source_files"].([]any)
+	for _, raw := range sourceFiles {
+		file, _ := raw.(map[string]any)
+		if filePath, _ := file["path"].(string); filePath != path {
+			continue
 		}
+		result.examType, _ = file["exam"].(string)
+		result.eye, _ = file["eye"].(string)
+		result.referenced = true
+		break
 	}
 	return result, nil
 }
 
-func validExamObjectPath(caseID, path string) bool {
-	prefix := fmt.Sprintf(fileStorage.CasesPrefix+"%s/", caseID)
-	return strings.HasPrefix(path, prefix) && path != prefix && path != prefix+"paciente_compilado.json"
-}
-
-func writeExamJSON(responseWriter http.ResponseWriter, record database.Exam) {
-	responseWriter.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(responseWriter).Encode(map[string]any{
+func writeExamJSON(responseWriter http.ResponseWriter, record Exam) {
+	httpresponse.WriteJSON(responseWriter, http.StatusOK, map[string]any{
 		"id":        record.ID,
 		"caseId":    record.CaseID,
 		"objectKey": record.ObjectKey,

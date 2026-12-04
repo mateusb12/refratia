@@ -1,3 +1,6 @@
+// Package progress streams NDJSON progress events. Its event types and
+// statuses are the contract in
+// frontend/src/shared/contracts/stream-contract.json (TestFrontendContractMatches).
 package progress
 
 import "context"
@@ -17,11 +20,45 @@ type Event struct {
 	TaskPercent    int    `json:"taskPercent,omitempty"`
 }
 
+// Event types: the "type" of each NDJSON line of a progress stream.
+const (
+	EventRun          = "run"
+	EventProgress     = "progress"
+	EventTaskProgress = "task_progress"
+	EventFileResult   = "file_result"
+	EventPartial      = "partial"
+	EventResult       = "result"
+	EventError        = "error"
+	// EventFields carries benchmark fields read before the result.
+	EventFields = "fields"
+)
+
 const (
 	TaskStatusRunning   = "running"
 	TaskStatusCompleted = "completed"
 	TaskStatusFailed    = "failed"
 )
+
+// Statuses of a file_result payload.
+const (
+	FileExtracted  = "extracted"
+	FileIdentified = "identified"
+	FilePartial    = "partial"
+	FileFailed     = "failed"
+)
+
+// Statuses of a file checkpoint check (/api/file-checkpoints/check):
+// a reusable result with fields, a stored upload or result without fields, or
+// nothing stored.
+const (
+	CheckpointProcessed = "processed"
+	CheckpointSaved     = "saved"
+	CheckpointNew       = "new"
+)
+
+// CheckpointBatchLimit caps the files of one checkpoint lookup request; the
+// frontend splits larger batches by the same number.
+const CheckpointBatchLimit = 100
 
 type Reporter func(Event)
 
@@ -140,13 +177,6 @@ func Emit(
 	ctx context.Context,
 	event Event,
 ) {
-	reporter, ok :=
-		ctx.Value(reporterKey{}).(Reporter)
-
-	if !ok || reporter == nil {
-		return
-	}
-
 	if event.Percent < 0 {
 		event.Percent = 0
 	}
@@ -182,11 +212,18 @@ func Emit(
 	}
 
 	event.Percent = mappedPercent
+	send(ctx, event)
+}
 
+// send hands event, with the context's filename, to the context's reporter.
+func send(ctx context.Context, event Event) {
+	reporter, ok := ctx.Value(reporterKey{}).(Reporter)
+	if !ok || reporter == nil {
+		return
+	}
 	if event.Filename == "" {
 		event.Filename = Filename(ctx)
 	}
-
 	reporter(event)
 }
 
@@ -199,7 +236,7 @@ func Report(
 	Emit(
 		ctx,
 		Event{
-			Type:    "progress",
+			Type:    EventProgress,
 			Percent: percent,
 			Stage:   stage,
 			Message: message,
@@ -222,13 +259,8 @@ func ReportTask(
 		taskPercent = 100
 	}
 
-	emit, ok := executionContext.Value(reporterKey{}).(Reporter)
-	if !ok || emit == nil {
-		return
-	}
-
-	emit(Event{
-		Type:           "task_progress",
+	send(executionContext, Event{
+		Type:           EventTaskProgress,
 		TaskIdentifier: taskIdentifier,
 		TaskLabel:      taskLabel,
 		TaskStatus:     taskStatus,

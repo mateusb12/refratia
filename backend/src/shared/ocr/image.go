@@ -8,7 +8,6 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"refratia/backend/src/shared/profiling"
-	"strings"
 )
 
 // DecodeImage decodes PNG/JPEG bytes.
@@ -129,16 +128,6 @@ func EncodePNG(img image.Image) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
-}
-
-// RunTesseractText runs tesseract with the given PSM and an optional character
-// whitelist and returns the plain text.
-func RunTesseractText(ctx context.Context, pngData []byte, psm int, whitelist string) (string, error) {
-	text, recognizeError := Recognize(ctx, pngData, psm, whitelist, false)
-	if recognizeError != nil {
-		return "", recognizeError
-	}
-	return strings.TrimRight(text, "\n"), nil
 }
 
 // AutoContrast stretches the 1st..99th grey percentile of img to 0..255.

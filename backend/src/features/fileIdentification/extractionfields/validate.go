@@ -1,9 +1,7 @@
-// Package extractionfields validates extracted clinical values against the
-// per-field domain described by field_spec.json (plausible range, printed
-// decimals, integer-ness, device step) and emits the C4 per-field diagnostics.
-//
-// field_spec.json is a copy of backend/benchmark/groundtruth/_field_spec.json
-// (embed cannot reach across packages); spec_test.go fails if they drift.
+// Package extractionfields owns field_spec.json, the per-field domain of every
+// exam (unit, kind, plausible range, printed decimals, device step, protocol
+// role, app paths). It validates extracted clinical values against it and
+// emits the C4 per-field diagnostics; the benchmark scores through Catalog.
 package extractionfields
 
 import (
@@ -21,24 +19,27 @@ import (
 //go:embed field_spec.json
 var specJSON []byte
 
-type fieldSpec struct {
+// FieldSpec is one field of field_spec.json. DeviceStep is the grid the
+// device prints the value on (refraction: 0.25 D), 0 when there is none.
+type FieldSpec struct {
+	Label           string      `json:"label"` // Portuguese display name
 	Unit            string      `json:"unit"`
 	Kind            string      `json:"kind"`
 	DecimalsPrinted *int        `json:"decimals_printed"`
 	PlausibleRange  *[2]float64 `json:"plausible_range"`
+	DeviceStep      float64     `json:"device_step"`
+	ProtocolRole    string      `json:"protocol_role"`
 	AppPaths        [][]string  `json:"app_paths"`
 }
 
-type specFile struct {
-	Fields map[string]map[string]fieldSpec `json:"fields"`
+// Spec is field_spec.json: the fields of each exam type. Protocol status
+// lives in examtype.
+type Spec struct {
+	Fields map[string]map[string]FieldSpec `json:"fields"`
 }
 
-// deviceStep holds domain rules that the spec does not carry: the grid on
-// which a device prints a value (refraction is printed in 0.25 D steps).
-var deviceStep = map[string]float64{
-	"refractometry/sphere_d":   0.25,
-	"refractometry/cylinder_d": 0.25,
-}
+// Catalog is the parsed field_spec.json. Read-only.
+var Catalog = loadSpec()
 
 // Diagnostic is one C4 entry. Identity fields never appear here, so RawText
 // (the offending value, clinical only) is allowed; Error is always templated.
@@ -70,37 +71,40 @@ func (d Diagnostic) Map() map[string]any {
 
 type located struct {
 	field string
-	spec  fieldSpec
+	spec  FieldSpec
 	path  []string // below eyes/<EYE>
 }
 
-var specs = loadSpec()
-
-func loadSpec() specFile {
-	var sf specFile
-	if err := json.Unmarshal(specJSON, &sf); err != nil {
+func loadSpec() *Spec {
+	var spec Spec
+	if err := json.Unmarshal(specJSON, &spec); err != nil {
 		panic("extractionfields: bad field_spec.json: " + err.Error())
 	}
-	return sf
+	return &spec
+}
+
+// eyePath returns the part of an app path below eyes/<EYE>; ok is false for
+// paths that are not per eye.
+func eyePath(p []string) ([]string, bool) {
+	// ["exams", key, "eyes", "<EYE>", ...rest]
+	if len(p) < 5 || p[2] != "eyes" || p[3] != "<EYE>" {
+		return nil, false
+	}
+	return p[4:], true
 }
 
 var locations = buildLocations()
 
 func buildLocations() map[string][]located {
-	var sf specFile
-	if err := json.Unmarshal(specJSON, &sf); err != nil {
-		panic("extractionfields: bad field_spec.json: " + err.Error())
-	}
 	out := map[string][]located{}
-	for examKey, fields := range sf.Fields {
+	for examKey, fields := range Catalog.Fields {
 		byPath := map[string]located{}
 		for name, spec := range fields {
 			for _, p := range spec.AppPaths {
-				// ["exams", key, "eyes", "<EYE>", ...rest]
-				if len(p) < 5 || p[2] != "eyes" || p[3] != "<EYE>" {
+				rest, ok := eyePath(p)
+				if !ok {
 					continue
 				}
-				rest := p[4:]
 				id := strings.Join(rest, "/")
 				// Several spec fields may share one app path (a compound
 				// value): the one with the most printed decimals is the value.
@@ -122,7 +126,7 @@ func buildLocations() map[string][]located {
 	return out
 }
 
-func decimals(s fieldSpec) int {
+func decimals(s FieldSpec) int {
 	if s.DecimalsPrinted == nil {
 		return -1
 	}
@@ -175,7 +179,7 @@ func onGrid(v, step float64) bool {
 }
 
 // check returns "" when the value is acceptable, otherwise a templated error.
-func check(examKey string, l located, v any) string {
+func check(l located, v any) string {
 	switch l.spec.Kind {
 	case "num", "int":
 		n, ok := toFloat(v)
@@ -185,17 +189,13 @@ func check(examKey string, l located, v any) string {
 		if r := l.spec.PlausibleRange; r != nil && (n < r[0] || n > r[1]) {
 			return "valor fora do intervalo plausível do campo"
 		}
-		d := decimals(l.spec)
-		if l.spec.Kind == "int" {
-			d = 0
-		}
-		if d >= 0 {
+		if d := decimals(l.spec); d >= 0 {
 			scaled := n * math.Pow(10, float64(d))
 			if math.Abs(scaled-math.Round(scaled)) > 1e-6 {
 				return "valor incompatível com as casas decimais impressas"
 			}
 		}
-		if step, ok := deviceStep[examKey+"/"+l.field]; ok && !onGrid(n, step) {
+		if step := l.spec.DeviceStep; step > 0 && !onGrid(n, step) {
 			return "valor fora do passo impresso pelo dispositivo"
 		}
 	case "date":
@@ -231,7 +231,7 @@ func ValidateEyes(fileSHA256, examKey string, exam map[string]any, eyeNames []st
 			v, present := lookup(eye, l.path)
 			if !present || v == nil {
 				d.Status, d.Stage = "missing", "mapping"
-			} else if msg := check(examKey, l, v); msg != "" {
+			} else if msg := check(l, v); msg != "" {
 				d.Status, d.Stage, d.Error = "unreadable", "validation", msg
 				d.RawText = fmt.Sprint(v)
 				remove(eye, l.path)
@@ -244,10 +244,11 @@ func ValidateEyes(fileSHA256, examKey string, exam map[string]any, eyeNames []st
 	return out
 }
 
-// Field is one storable spec field of an exam: its spec name, kind, unit,
-// printed decimals and its canonical app path below eyes/<EYE>.
+// Field is one storable spec field of an exam: its spec name, display label,
+// kind, unit, printed decimals and its canonical app path below eyes/<EYE>.
 type Field struct {
 	Name     string
+	Label    string
 	Kind     string
 	Unit     string
 	Decimals int
@@ -258,13 +259,12 @@ type Field struct {
 // store (fields without an app path are skipped).
 func Fields(examKey string) []Field {
 	out := []Field{}
-	for name, spec := range specs.Fields[examKey] {
+	for name, spec := range Catalog.Fields[examKey] {
 		for _, p := range spec.AppPaths {
-			if len(p) < 5 || p[2] != "eyes" || p[3] != "<EYE>" {
-				continue
+			if rest, ok := eyePath(p); ok {
+				out = append(out, Field{Name: name, Label: spec.Label, Kind: spec.Kind, Unit: spec.Unit, Decimals: decimals(spec), Path: rest})
+				break
 			}
-			out = append(out, Field{Name: name, Kind: spec.Kind, Unit: spec.Unit, Decimals: decimals(spec), Path: p[4:]})
-			break
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -283,7 +283,7 @@ type Rule struct {
 
 // RuleFor returns the printed-format rule of a spec field.
 func RuleFor(examKey, field string) (Rule, bool) {
-	spec, ok := specs.Fields[examKey][field]
+	spec, ok := Catalog.Fields[examKey][field]
 	if !ok {
 		return Rule{}, false
 	}
@@ -300,7 +300,7 @@ func RuleFor(examKey, field string) (Rule, bool) {
 // Hint is what an extractor knows about how it read (or why it could not read)
 // a field; ApplyHint merges it into the validation diagnostic of that field.
 type Hint struct {
-	Spec       string // field name in _field_spec.json
+	Spec       string // field name in field_spec.json
 	Status     string // "valid" | "not_applicable" | "conflicting" (others come from validation)
 	Stage      string
 	Screen     string

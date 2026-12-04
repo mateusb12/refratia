@@ -18,7 +18,9 @@ type Row struct {
 	Words []Word
 }
 
-func ParseTSVWords(tsv string) ([]Word, int, error) {
+// ParseTSVWords returns the recognised words of tesseract TSV output and the
+// page width.
+func ParseTSVWords(tsv string) ([]Word, int) {
 	lines := strings.Split(tsv, "\n")
 	words := make([]Word, 0)
 	pageWidth := 0
@@ -52,7 +54,7 @@ func ParseTSVWords(tsv string) ([]Word, int, error) {
 		})
 	}
 
-	return words, pageWidth, nil
+	return words, pageWidth
 }
 
 func GroupRows(words []Word, tolerance int) []Row {

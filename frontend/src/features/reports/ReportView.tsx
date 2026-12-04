@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import clsx from 'clsx'
 import { AlertTriangle, ArrowLeft, Check, Database, FileCheck, FileQuestion, FileSearch, Trash2, X } from 'lucide-react'
-import { formatBirthDate } from '../../shared/date'
+import type { IntakeAnalysis } from '../../shared/contracts/patient-analysis'
+import { formatDateLong } from '../../shared/date'
 import { Eyebrow, InformationNotice, StatusBadge } from '../../shared/ui'
-import ProtocolDecisionFlow from './ProtocolDecisionFlow'
+import ProtocolDecisionFlow from '../protocol/ProtocolDecisionFlow'
 import {
   getReportDocuments,
   getReportExtractedData,
@@ -13,18 +14,15 @@ import {
   type DocumentReview,
   type ExtractedDatum,
   type Metric,
-  type ReportData,
 } from './reportModel'
 
 export default function ReportView({
   data,
-  bundled,
   deleting,
   onBack,
   onDelete,
 }: {
-  data: ReportData
-  bundled: boolean
+  data: IntakeAnalysis
   deleting: boolean
   onBack: () => void
   onDelete?: () => void
@@ -51,10 +49,10 @@ export default function ReportView({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="m-0 font-display text-2xl tracking-[-0.02em]">{data.patient.full_name}</h2>
-              <StatusBadge tone="warning">{bundled ? 'CASO REAL' : 'CASO SALVO'}</StatusBadge>
+              <StatusBadge tone="warning">CASO SALVO</StatusBadge>
             </div>
             <p className="mb-0 mt-2 max-w-[760px] text-base leading-relaxed text-text-secondary">
-              Nascimento: {formatBirthDate(data.patient.birth_date)}
+              Nascimento: {formatDateLong(data.patient?.birth_date)}
             </p>
             <ReportHeaderSummary data={data} />
           </div>
@@ -87,7 +85,7 @@ export default function ReportView({
   )
 }
 
-function ReportHeaderSummary({ data }: { data: ReportData }) {
+function ReportHeaderSummary({ data }: { data: IntakeAnalysis }) {
   const summary = reportHeaderSummary(data)
   const rows = [
     ['Idade', summary.age],
@@ -114,7 +112,7 @@ function MetricCard({ label, value, detail, tone }: Metric) {
     <article className="relative overflow-hidden rounded-[14px] border border-border bg-surface p-5 shadow-sm">
       <div className={clsx(
         'absolute right-0 top-0 h-16 w-16 rounded-bl-[64px] opacity-60',
-        tone === 'warning' ? 'bg-warning-soft' : tone === 'success' ? 'bg-success-soft' : 'bg-primary-soft',
+        tone === 'warning' ? 'bg-warning-soft' : 'bg-success-soft',
       )} />
       <span className="relative text-xs font-medium text-text-secondary">{label}</span>
       <strong className="relative mt-4 block font-display text-2xl leading-none tracking-[-0.04em]">{value}</strong>
@@ -132,7 +130,6 @@ function DocumentsReview({
   expanded: string | null
   onToggle: (name: string) => void
 }) {
-  const received = items.filter((document) => document.status !== 'Não enviado').length
   const selectedDocument = items.find((document) => document.name === expanded)
   const [imageZoom, setImageZoom] = useState(100)
   const selectedIsPdf = selectedDocument?.filename.toLowerCase().endsWith('.pdf')
@@ -149,19 +146,17 @@ function DocumentsReview({
             Arquivos disponíveis no sistema para a revisão deste caso.
           </p>
         </div>
-        <StatusBadge tone={received === items.length ? 'success' : 'warning'}>{received} de {items.length} recebidos</StatusBadge>
+        <StatusBadge tone="success">{items.length} de {items.length} recebidos</StatusBadge>
       </div>
 
       <div className="mt-5 grid grid-cols-3 gap-3 max-[1100px]:grid-cols-2 max-[580px]:grid-cols-1">
-        {items.map((document) => {
-          const tone = document.status === 'Processado' ? 'success' : document.status === 'Atenção' ? 'warning' : 'neutral'
-          return (
+        {items.map((document) => (
             <article key={document.name} className="rounded-xl border border-border bg-surface-muted p-4">
               <div className="flex items-start justify-between gap-3">
                 <span className="grid h-9 w-9 flex-none place-items-center rounded-lg bg-surface text-primary shadow-sm">
-                  {document.status === 'Não enviado' ? <FileQuestion size={18} /> : <FileCheck size={18} />}
+                  <FileCheck size={18} />
                 </span>
-                <StatusBadge tone={tone}>{document.status}</StatusBadge>
+                <StatusBadge tone="success">Processado</StatusBadge>
               </div>
               <h3 className="mb-0 mt-3 font-display text-sm">{document.name}</h3>
               <p className="mb-0 mt-3 truncate text-xs text-text-muted" title={document.filename}>
@@ -181,8 +176,7 @@ function DocumentsReview({
                 </p>
               )}
             </article>
-          )
-        })}
+        ))}
       </div>
 
       {selectedDocument?.url && (
@@ -206,7 +200,7 @@ function DocumentsReview({
         </div>
       )}
 
-      {!items.some((document) => /oct|retina/i.test(document.name) && document.status !== 'Não enviado') && <div className="mt-4">
+      {!items.some((document) => /oct|retina/i.test(document.name)) && <div className="mt-4">
         <InformationNotice>
           OCT de retina não enviado. A ausência deste dado não altera a recomendação atual.
         </InformationNotice>

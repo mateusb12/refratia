@@ -8,12 +8,11 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
-	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
 	specularmicroscopy "refratia/backend/src/features/examParsers/specularmicroscopy"
+	"refratia/backend/src/shared/examtype"
 	pdfutil "refratia/backend/src/shared/pdf"
 )
 
@@ -64,7 +63,7 @@ func InspectFile(
 	}
 
 	if examType, eye, ok :=
-		CanonicalClassificationFromFilename(file.Filename); ok {
+		examtype.FromFilename(file.Filename); ok {
 		item.RecognizedExamType = examType
 		item.RecognizedEye = eye
 	}
@@ -133,13 +132,14 @@ func InspectFile(
 		// Falha de OCR no prefiltro não deve impedir upload.
 		// Nesse caso o usuário simplesmente classifica manualmente.
 		if detectErr == nil && detected {
-			item.RecognizedExamType = "specular_microscopy"
-			item.RecognizedEye = "AO"
+			specular, _ := examtype.Lookup(examtype.Specular)
+			item.RecognizedExamType = specular.Key
+			item.RecognizedEye = specular.ForcedEye
 			item.Candidates =
 				append(
 					item.Candidates,
 					ExamCandidate{
-						ExamType: "specular_microscopy",
+						ExamType: specular.Key,
 						Score:    90,
 						Reason: "OCR reconheceu Cell Density " +
 							"com valor plausível",
@@ -150,7 +150,7 @@ func InspectFile(
 
 	if item.RecognizedExamType == "" &&
 		strings.HasPrefix(strings.ToLower(file.ContentType), "image/") {
-		if examType, _ := ClassifyContent(
+		if examType, _, _ := ClassifyContentEye(
 			ctx,
 			file.ContentType,
 			file.Data,
@@ -169,79 +169,6 @@ func InspectFile(
 	}
 
 	return item
-}
-
-var canonicalTimestampPattern = regexp.MustCompile(`^\d{8}_\d{4,6}$`)
-
-func CanonicalClassificationFromFilename(
-	filename string,
-) (string, string, bool) {
-	filename = filepath.Base(strings.TrimSpace(filename))
-	parts := strings.Split(filename, "__")
-
-	if len(parts) >= 4 && canonicalTimestampPattern.MatchString(
-		strings.TrimSuffix(parts[len(parts)-1], fileExtension(filename)),
-	) && strings.TrimSpace(strings.Join(parts[2:len(parts)-1], "__")) != "" {
-		if examType, ok := examTypeFromFilenameLabel(parts[0]); ok {
-			if eye, ok := normalizeFilenameEye(parts[1]); ok {
-				return examType, eye, true
-			}
-		}
-	}
-
-	stem := strings.TrimSuffix(filename, fileExtension(filename))
-	examMatch := regexp.MustCompile(`(?i)(^|[[:space:]_-])(PENTACAM|EYESUITE|BIOMETRIA|BIO|AUTO|RETINA|OCT|CORNEA|ANTSEG|TOPOGRAFIA|TOPO|MICROSCOPIA([_[:space:]]+ESPECULAR)?)([[:space:]_-]|$)`).FindStringSubmatch(stem)
-	if len(examMatch) != 5 {
-		return "", "", false
-	}
-
-	examType, ok := examTypeFromFilenameLabel(examMatch[2])
-	if !ok {
-		return "", "", false
-	}
-
-	if examType == "specular_microscopy" {
-		return examType, "AO", true
-	}
-
-	eyeMatch := regexp.MustCompile(`(?i)(^|[[:space:]_-])(OD|OE|OS|AO)([[:space:]_-]|$)`).FindStringSubmatch(stem)
-	if len(eyeMatch) != 4 {
-		return "", "", false
-	}
-	eye, ok := normalizeFilenameEye(eyeMatch[2])
-	return examType, eye, ok
-}
-
-func examTypeFromFilenameLabel(label string) (string, bool) {
-	switch strings.ToUpper(strings.TrimSpace(label)) {
-	case "PENTACAM":
-		return "pentacam_corneal_tomography", true
-	case "EYESUITE", "BIOMETRIA", "BIO", "AUTO":
-		if strings.EqualFold(strings.TrimSpace(label), "AUTO") {
-			return "refractometry", true
-		}
-		return "iol_calculation", true
-	case "MICROSCOPIA_ESPECULAR", "MICROSCOPIA ESPECULAR", "MICROSCOPIA":
-		return "specular_microscopy", true
-	case "RETINA":
-		return "fundus_retinography", true
-	case "OCT":
-		return "oct_retina", true
-	case "CORNEA", "ANTSEG":
-		return "anterior_segment_photo", true
-	case "TOPO", "TOPOGRAFIA":
-		return "corneal_topography_other", true
-	default:
-		return "", false
-	}
-}
-
-func normalizeFilenameEye(value string) (string, bool) {
-	eye := strings.ToUpper(strings.TrimSpace(value))
-	if eye == "OE" {
-		eye = "OS"
-	}
-	return eye, validEye(eye)
 }
 
 func ParseClassifications(
@@ -282,8 +209,8 @@ func ParseClassifications(
 					)
 			}
 
-			examType, ok :=
-				ContractExamType(
+			exam, ok :=
+				examtype.Resolve(
 					classification.ExamType,
 				)
 
@@ -295,16 +222,10 @@ func ParseClassifications(
 					)
 			}
 
-			eye :=
-				strings.ToUpper(
-					strings.TrimSpace(
-						classification.Eye,
-					),
-				)
-
-			if examType == "specular_microscopy" {
-				eye = "AO"
-			} else if !validEye(eye) {
+			eye, validEye := examtype.NormalizeEye(classification.Eye)
+			if exam.ForcedEye != "" {
+				eye = exam.ForcedEye
+			} else if !validEye {
 				return nil,
 					fmt.Errorf(
 						"eye inválido: %q",
@@ -315,65 +236,13 @@ func ParseClassifications(
 			result[sha] =
 				Classification{
 					SHA256:   sha,
-					ExamType: examType,
+					ExamType: exam.Key,
 					Eye:      eye,
 				}
 		}
 	}
 
 	return result, nil
-}
-
-// ContractExamType is the single exam-type vocabulary of the pipeline: the
-// contract key (ground truth `exam_type`). It also accepts the legacy upper
-// case labels that older callers and stored checkpoints carry, and the
-// out-of-protocol types that are recognised for identity only.
-func ContractExamType(value string) (string, bool) {
-	value = strings.TrimSpace(value)
-	switch value {
-	case "pentacam_corneal_tomography", "iol_calculation",
-		"refractometry", "specular_microscopy", "fundus_retinography",
-		"oct_retina", "anterior_segment_photo", "corneal_topography_other":
-		return value, true
-	}
-	return examTypeFromFilenameLabel(value)
-}
-
-// ExamTypeFromContract returns the legacy upper case label of a contract key.
-//
-// Deprecated: use ContractExamType; kept for callers that still switch on
-// labels.
-func ExamTypeFromContract(
-	value string,
-) (string, bool) {
-	switch strings.TrimSpace(value) {
-	case "pentacam_corneal_tomography":
-		return "PENTACAM", true
-
-	case "iol_calculation":
-		return "EYESUITE", true
-
-	case "refractometry":
-		return "AUTO", true
-
-	case "specular_microscopy":
-		return "MICROSCOPIA_ESPECULAR", true
-
-	case "fundus_retinography":
-		return "RETINA", true
-
-	case "oct_retina":
-		return "OCT", true
-
-	case "anterior_segment_photo":
-		return "ANTSEG", true
-
-	case "corneal_topography_other":
-		return "TOPO", true
-
-	default:
-		return "", false
-	}
 }
 
 func CanonicalExamFilename(
@@ -383,37 +252,9 @@ func CanonicalExamFilename(
 	extension string,
 	sha256 string,
 ) string {
-	labels :=
-		map[string]string{
-			"pentacam_corneal_tomography": "PENTACAM",
-			"PENTACAM":                    "PENTACAM",
-
-			"iol_calculation": "EYESUITE",
-			"EYESUITE":        "EYESUITE",
-
-			"specular_microscopy":   "MICROSCOPIA_ESPECULAR",
-			"MICROSCOPIA_ESPECULAR": "MICROSCOPIA_ESPECULAR",
-
-			"refractometry": "AUTO",
-			"AUTO":          "AUTO",
-
-			"fundus_retinography": "RETINA",
-			"RETINA":              "RETINA",
-
-			"oct_retina": "OCT",
-			"OCT":        "OCT",
-
-			"anterior_segment_photo": "ANTSEG",
-			"ANTSEG":                 "ANTSEG",
-
-			"corneal_topography_other": "TOPO",
-			"TOPO":                     "TOPO",
-		}
-
-	label := labels[examType]
-
-	if label == "" {
-		label = "EXAME"
+	label := "EXAME"
+	if exam, ok := examtype.Resolve(examType); ok {
+		label = exam.FilenameLabel
 	}
 
 	patient =
@@ -455,64 +296,5 @@ func CanonicalExamFilename(
 		time.Now().UTC().
 			Format("20060102_150405"),
 		extension,
-	)
-}
-
-func validEye(
-	eye string,
-) bool {
-	switch eye {
-	case "OD", "OS", "AO":
-		return true
-
-	default:
-		return false
-	}
-}
-
-func fileExtension(
-	filename string,
-) string {
-	index :=
-		strings.LastIndex(
-			filename,
-			".",
-		)
-
-	if index < 0 {
-		return ""
-	}
-
-	return filename[index:]
-}
-
-// ExamTypeFromFilename returns the exam type encoded in a canonical or legacy filename, or "".
-func ExamTypeFromFilename(
-	filename string,
-) string {
-	if examType, _, ok := CanonicalClassificationFromFilename(filename); ok {
-		return examType
-	}
-
-	return ""
-}
-
-// EyeFromFilename returns the eye encoded in a canonical or legacy filename; a
-// draft name "<label>__<EYE>..." still yields its second segment.
-func EyeFromFilename(
-	filename string,
-) string {
-	if _, eye, ok := CanonicalClassificationFromFilename(filename); ok {
-		return eye
-	}
-
-	parts := strings.Split(filename, "__")
-
-	if len(parts) < 2 {
-		return ""
-	}
-
-	return strings.ToUpper(
-		strings.TrimSpace(parts[1]),
 	)
 }

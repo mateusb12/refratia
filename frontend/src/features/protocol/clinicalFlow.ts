@@ -1,4 +1,5 @@
-import { calculateAge, isoDateOrNull } from '../../shared/date.ts'
+import { examEye, fieldValue } from '../../shared/contracts/exam-contracts.ts'
+import { asDateOrder, birthDateIso, dateParts, isoDateOrNull, parseDate } from '../../shared/date.ts'
 
 // Protocolo_RefratIA_FINAL p14 / p45 item 45g: the only place the age thresholds live.
 export const MIN_PROTOCOL_AGE = 18
@@ -15,52 +16,44 @@ export function selectClinicalFlow(age: number | null): ClinicalFlow | null {
   return 'C'
 }
 
-const MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro']
-
-// patient.birth_date arrives as ISO from the API, but reports' normalizeSavedReport rewrites it with
-// formatBirthDate ("16 de agosto de 2000"); both are unambiguous, anything else is unknown.
-function parseBirthDate(value: unknown) {
-  const raw = typeof value === 'string' ? value.trim() : ''
-  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/)
-  if (iso) return isoDateOrNull(+iso[1], +iso[2], +iso[3])
-  const long = raw.match(/^(\d{1,2}) de ([a-zç]+) de (\d{4})$/i)
-  const month = long ? MONTHS.indexOf(long[2].toLowerCase()) + 1 : 0
-  return long && month > 0 ? isoDateOrNull(+long[3], month, +long[1]) : null
+/** Document paths of one exam of the analysis. */
+export function sourcesOf(exam: any): string[] {
+  const src = exam?.source
+  return Array.isArray(src) ? src.filter((s: unknown) => typeof s === 'string') : typeof src === 'string' ? [src] : []
 }
 
-// Pure string parsing (no Date objects) so the result never shifts with the timezone.
-function parseExamDate(value: unknown, order: unknown) {
-  const raw = typeof value === 'string' ? value.trim() : ''
-  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[\sT]|$)/)
-  if (iso) return isoDateOrNull(Number(iso[1]), Number(iso[2]), Number(iso[3]))
-  const m = raw.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s|$)/)
-  if (!m) return null
-  const a = Number(m[1])
-  const b = Number(m[2])
-  const y = Number(m[3])
-  if (order === 'DMY') return isoDateOrNull(y, b, a)
-  if (order === 'MDY') return isoDateOrNull(y, a, b)
-  if (a > 12) return isoDateOrNull(y, b, a)
-  if (b > 12) return isoDateOrNull(y, a, b)
-  return a === b ? isoDateOrNull(y, b, a) : null // ambiguous without date_order: unknown
-}
-
-function pentacamDates(analysis: any): string[] {
-  const src = analysis?.exams?.pentacam_corneal_tomography?.source
-  const sources: string[] = Array.isArray(src) ? src : typeof src === 'string' ? [src] : []
+/**
+ * Every date read for one exam: the identity check's timestamps of the exam's documents (an empty reading is a date not
+ * read, not a conflict) plus the exam's own date fields. Unparseable readings stay as null.
+ */
+export function examDates(analysis: any, exam: any, ownDates: unknown[]): (string | null)[] {
+  const sources = sourcesOf(exam)
   const entries = Array.isArray(analysis?.verificacao_identidade) ? analysis.verificacao_identidade : []
-  const dates = entries
-    .filter((e: any) => sources.includes(e?.source) && String(e?.timestamp_lido ?? '').trim() !== '') // empty = date not read, not a conflict
-    .map((e: any) => parseExamDate(e?.timestamp_lido, e?.date_order))
-  // eyes.<OD|OS>.exam_at: ISO datetime; parseExamDate keeps the printed calendar date (no tz conversion)
-  const eyes = analysis?.exams?.pentacam_corneal_tomography?.eyes
-  for (const eye of ['OD', 'OS']) {
-    const at = eyes?.[eye]?.exam_at
-    if (String(at ?? '').trim() !== '') dates.push(parseExamDate(at, undefined))
+  const dates: (string | null)[] = entries
+    .filter((e: any) => sources.includes(e?.source) && String(e?.timestamp_lido ?? '').trim() !== '')
+    .map((e: any) => parseDate(e.timestamp_lido, asDateOrder(e.date_order) ?? 'infer'))
+  for (const value of ownDates) {
+    // exam_at is an ISO datetime: the printed calendar date is kept (no timezone conversion)
+    if (String(value ?? '').trim() !== '') dates.push(parseDate(value, 'infer'))
   }
-  // one unparseable Pentacam date makes the reference unknown, never silently skipped
+  return dates
+}
+
+/** The Pentacam's distinct dates, sorted; [] when none was read or any reading is unparseable (never silently skipped). */
+export function pentacamDates(analysis: any): string[] {
+  const exam = analysis?.exams?.pentacam_corneal_tomography
+  const dates = examDates(analysis, exam, [exam?.eyes?.OD?.exam_at, exam?.eyes?.OS?.exam_at])
   if (dates.length === 0 || dates.includes(null)) return []
-  return [...new Set<string>(dates)].sort()
+  return [...new Set(dates as string[])].sort()
+}
+
+function ageAt(birthIso: string, referenceIso: string) {
+  const [by, bm, bd] = birthIso.split('-').map(Number)
+  const [ry, rm, rd] = referenceIso.split('-').map(Number)
+  const age = ry - by - (rm < bm || (rm === bm && rd < bd) ? 1 : 0)
+  // ponytail: age 0 has only ever meant "birth date read as the exam date" (refractive-surgery exams are not done on
+  // infants), so it is unknown rather than a real age.
+  return age >= 1 ? age : null
 }
 
 const DASH = /^\s*[-–—]+\s*$/
@@ -83,7 +76,7 @@ export function keratoconusForAnalysis(analysis: unknown): { status: TkcStatus; 
   const a = analysis as any
   const diagnostics: any[] = Array.isArray(a?.extraction_diagnostics) ? a.extraction_diagnostics : []
   const eyeStatus = (eye: 'OD' | 'OS'): TkcStatus => {
-    const value = a?.exams?.pentacam_corneal_tomography?.eyes?.[eye]?.topometric_indices_8mm?.tkc
+    const value = fieldValue(examEye(a, 'pentacam_corneal_tomography', eye), 'pentacam_corneal_tomography', 'tkc')
     if (typeof value === 'string' && value.trim() !== '') return keratoconusStatus([value])
     const printedDash = diagnostics.some((d) => d?.exam_type === 'pentacam_corneal_tomography' && d?.eye === eye &&
       d?.field === 'tkc' && d?.status === 'not_applicable' && d?.stage === 'recognition')
@@ -95,16 +88,10 @@ export function keratoconusForAnalysis(analysis: unknown): { status: TkcStatus; 
   return { status, eyes }
 }
 
-/** ISO date of the Pentacam exam, or null when absent, unparseable or conflicting. */
-export function pentacamReferenceDate(analysis: unknown): string | null {
-  const dates = pentacamDates(analysis)
-  return dates.length === 1 ? dates[0] : null
-}
-
 export function clinicalFlowForAnalysis(analysis: unknown) {
-  const birthIso = parseBirthDate((analysis as any)?.patient?.birth_date)
+  const birthIso = birthDateIso((analysis as any)?.patient?.birth_date)
   const dates = birthIso ? pentacamDates(analysis) : []
-  const ages = dates.map((d) => calculateAge(birthIso, d))
+  const ages = dates.map((d) => ageAt(birthIso!, d))
   const age = ages.length > 0 && ages.every((a) => a !== null && a === ages[0]) ? ages[0] : null
   return { age, flow: selectClinicalFlow(age), referenceDate: age === null ? null : dates[0] }
 }
@@ -117,28 +104,22 @@ export function clinicalFlowForAnalysis(analysis: unknown) {
 export function birthDateInversion(analysis: unknown) {
   const a = analysis as any
   const { age, flow, referenceDate } = clinicalFlowForAnalysis(a)
-  const birth = parseBirthDate(a?.patient?.birth_date)
+  const birth = birthDateIso(a?.patient?.birth_date)
   if (!birth) return null
-  const [by, bm, bd] = [+birth.slice(0, 4), +birth.slice(5, 7), +birth.slice(8)]
-  const src = a?.exams?.pentacam_corneal_tomography?.source
-  const sources: string[] = Array.isArray(src) ? src : typeof src === 'string' ? [src] : []
+  const [by, bm, bd] = birth.split('-').map(Number)
+  const sources = sourcesOf(a?.exams?.pentacam_corneal_tomography)
   const entries = Array.isArray(a?.verificacao_identidade) ? a.verificacao_identidade : []
   const inverted = entries.some((e: any) => {
     if (sources.includes(e?.source)) return false
-    const raw = String(e?.nascimento_lido ?? '').trim()
-    let d = 0, m = 0, y = 0
-    const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/)
-    const slash = raw.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})$/)
-    if (iso) [y, m, d] = [+iso[1], +iso[2], +iso[3]]
-    else if (slash && e?.date_order === 'DMY') [d, m, y] = [+slash[1], +slash[2], +slash[3]]
-    else if (slash && e?.date_order === 'MDY') [m, d, y] = [+slash[1], +slash[2], +slash[3]]
-    else return false
-    const sameYear = y === by || (y < 100 && y === by % 100)
-    return sameYear && bm !== bd && d === bm && m === bd
+    // only a reading whose order the device declared (or an unambiguous one) can be called an inversion
+    const read = dateParts(e?.nascimento_lido, asDateOrder(e?.date_order))
+    if (!read) return false
+    const sameYear = read.year === by || (read.year < 100 && read.year === by % 100)
+    return sameYear && bm !== bd && read.day === bm && read.month === bd
   })
   const swapped = isoDateOrNull(by, bd, bm)
   if (!inverted || !swapped) return null
-  const otherAge = referenceDate ? calculateAge(swapped, referenceDate) : null
+  const otherAge = referenceDate ? ageAt(swapped, referenceDate) : null
   const otherFlow = selectClinicalFlow(otherAge)
   return { pentacamReading: birth, otherReading: swapped, age, flow, otherAge, otherFlow, changesFlow: flow !== null && otherFlow !== null && otherFlow !== flow }
 }

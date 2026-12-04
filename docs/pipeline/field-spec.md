@@ -1,8 +1,8 @@
 # RefratIA: field specification and benchmark ground truth
 
-Sources: `docs/Protocolo_RefratIA_FINAL.pdf` (revision 17/10/2026, items 1–78: section 0, 0.A–0.D, section 1 "Dados de entrada necessários", section 2 parameters, Fluxos A/B/C, section 8) and `docs/RefratIA_Guia_Implementacao_Programador.pdf`. The app shapes come from `backend/features/patient/contract.go` (official exam keys), `frontend/src/contracts/exam-contracts.ts` (audit field paths) and `frontend/src/contracts/patient-analysis.ts`.
+Sources: `docs/Protocolo_RefratIA_FINAL.pdf` (revision 17/10/2026, items 1–78: section 0, 0.A–0.D, section 1 "Dados de entrada necessários", section 2 parameters, Fluxos A/B/C, section 8) and `docs/RefratIA_Guia_Implementacao_Programador.pdf`. The app shapes come from `backend/src/shared/examtype/examtype.go` (exam keys and which are official; mirrored in `frontend/src/shared/contracts/exam-types.json`), `frontend/src/shared/contracts/exam-contracts.ts` (audit field paths) and `frontend/src/shared/contracts/patient-analysis.ts`.
 
-There is also a machine-readable version: `backend/benchmark/groundtruth/_field_spec.json`. It gives every field's unit, kind, printed decimals, plausible range, protocol role and app JSON path(s).
+There is also a machine-readable version: `backend/src/features/fileIdentification/extractionfields/field_spec.json` (the benchmark loads it through that package). It gives every field's unit, kind, printed decimals, plausible range, protocol role and app JSON path(s), and `device_step` for fields the device prints on a fixed grid (refractometry sphere/cylinder: 0.25 D).
 
 ## 1. Protocol rules that matter for extraction
 
@@ -209,7 +209,7 @@ No document in any folder belongs to a different person.
 
 Every clinical numeric value in the corpus was read unambiguously at high zoom. There are no numeric needs_human items.
 
-## 8. Discrepancies with prior app outputs (`frontend/data/paciente_compilado.json`, `frontend/data/rolmey/paciente_compilado.json`, both rolmey)
+## 8. Discrepancies with prior app outputs (the former demo files `frontend/data/paciente_compilado.json` and `frontend/data/rolmey/paciente_compilado.json`, both rolmey, since removed from the repo)
 
 - **OS ARTmax:** printed **366** (verified at 500 dpi); the app output says 368.
 - **OS Prof.Câm.Ant (Ext.):** printed **3.90 mm**; the app output says 4.0.

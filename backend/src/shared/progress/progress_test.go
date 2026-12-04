@@ -67,6 +67,15 @@ func TestNestedRangeMapping(t *testing.T) {
 	}
 }
 
+func TestReportTaskCarriesFilename(t *testing.T) {
+	var got Event
+	ctx := WithFilename(WithReporter(context.Background(), func(event Event) { got = event }), "a.pdf")
+	ReportTask(ctx, "ocr", "OCR", TaskStatusRunning, 150)
+	if got.Type != EventTaskProgress || got.Filename != "a.pdf" || got.TaskPercent != 100 {
+		t.Fatalf("unexpected task event: %+v", got)
+	}
+}
+
 func TestReportWithoutReporterIsNoop(t *testing.T) {
 	Report(
 		context.Background(),

@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -15,11 +16,12 @@ import (
 	"github.com/aws/smithy-go"
 
 	"refratia/backend/src/shared/fileStorage"
+	"refratia/backend/src/shared/progress"
 )
 
-// memoryStorage is the slice of fileStorage.Repository the checkpoints use.
+// memoryStorage is the slice of fileStorage.API the checkpoints use.
 type memoryStorage struct {
-	fileStorage.Repository
+	fileStorage.API
 	mutex   sync.Mutex
 	objects map[string][]byte
 }
@@ -70,24 +72,16 @@ func retinaFile(eye string) UploadedFile {
 	}, Data: []byte("img")}
 }
 
-// The analyze loop passes canonical contract keys; completeness must accept them.
-func TestCheckpointCompletenessAcceptsContractKeys(t *testing.T) {
-	if !fileCheckpointResultIsComplete(completeRetinaAnalysis(), "fundus_retinography", "OD", "") {
-		t.Fatal("complete retina result rejected for contract key fundus_retinography")
-	}
-	if !fileCheckpointResultIsComplete(completeRetinaAnalysis(), "RETINA", "OD", "") {
-		t.Fatal("legacy label no longer accepted")
-	}
-}
-
-// saveThenPrepare runs the real write path (emitLocalFileResult) for file, then
+// saveThenPrepare runs the real write path (checkpointer.save) for file, then
 // mutate may tamper with the stored object, then the real read path runs for next.
 func saveThenPrepare(t *testing.T, file, next UploadedFile, mutate func(storage *memoryStorage, key string)) (bool, string, map[string]any) {
 	t.Helper()
 	storage := newMemoryStorage()
-	executionContext := withFileCheckpointStorage(context.Background(), storage, "bucket", false, nil)
-	emitLocalFileResult(withCurrentCheckpointFile(executionContext, file), file.Metadata.Filename,
-		"fundus_retinography", file.Metadata.Eye, "extracted", "ok", completeRetinaAnalysis())
+	checkpoints := &checkpointer{storage: &fileStorage.Repository{API: storage, Bucket: "bucket"}}
+	outcome := fileOutcome{examType: "fundus_retinography", eye: file.Metadata.Eye, status: progress.FileExtracted}
+	if _, err := checkpoints.save(context.Background(), file, outcome, completeRetinaAnalysis(), extractionStart{}); err != nil {
+		t.Fatal(err)
+	}
 	key := processedFileCheckpointObjectKey(file.Metadata.SHA256)
 	if _, err := storage.object(key); err != nil {
 		t.Fatal("complete result was not checkpointed")
@@ -96,11 +90,11 @@ func saveThenPrepare(t *testing.T, file, next UploadedFile, mutate func(storage 
 		mutate(storage, key)
 	}
 	analysis := map[string]any{"exams": map[string]any{}}
-	reused, miss, err := prepareFileForIdempotentProcessing(withCurrentCheckpointFile(executionContext, next), next, analysis)
+	reused, miss, err := checkpoints.reuse(context.Background(), next, analysis)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reused, miss, analysis
+	return reused != nil, miss, analysis
 }
 
 func rewriteCheckpoint(edit func(*processedFileCheckpoint)) func(*memoryStorage, string) {
@@ -123,11 +117,7 @@ func TestCheckpointReuse(t *testing.T) {
 	}{
 		{"identical upload hits", file, nil, ""},
 		{"renamed upload hits", func() UploadedFile { renamed := file; renamed.Metadata.Filename = "other.jpg"; return renamed }(), nil, ""},
-		{"stale processor version", file, rewriteCheckpoint(func(c *processedFileCheckpoint) { c.ProcessorVersion = "v1" }), "version"},
-		{"previous processor version v6", file, rewriteCheckpoint(func(c *processedFileCheckpoint) { c.ProcessorVersion = "v6" }), "version"},
-		{"previous processor version v7", file, rewriteCheckpoint(func(c *processedFileCheckpoint) { c.ProcessorVersion = "v7" }), "version"},
-		{"previous processor version v8", file, rewriteCheckpoint(func(c *processedFileCheckpoint) { c.ProcessorVersion = "v8" }), "version"},
-		{"previous processor version v9", file, rewriteCheckpoint(func(c *processedFileCheckpoint) { c.ProcessorVersion = "v9" }), "version"},
+		{"other processor version", file, rewriteCheckpoint(func(c *processedFileCheckpoint) { c.ProcessorVersion = "v1" }), "version"},
 		{"incomplete result", file, rewriteCheckpoint(func(c *processedFileCheckpoint) {
 			exam := c.Analysis["exams"].(map[string]any)["fundus_retinography"].(map[string]any)
 			delete(exam["eyes"].(map[string]any)["OD"].(map[string]any), "exam_datetime")
@@ -151,44 +141,6 @@ func TestCheckpointReuse(t *testing.T) {
 	}
 }
 
-// Checkpoints from before v9 (v6: no "+" in staging grades; v7: no birth-date re-check after padding; v8: ISV/KI
-// and EyeSuite K axes read by the older readers) live under
-// other keys, so the current reader never sees them and re-extracts.
-func TestOlderCheckpointsAreNotReused(t *testing.T) {
-	key := processedFileCheckpointObjectKey(strings.Repeat("ab", 32))
-	for _, old := range []string{"/v6/", "/v7/", "/v8/", "/v9/"} {
-		if strings.Contains(key, old) {
-			t.Fatalf("current checkpoint key %q still reads %s objects", key, old)
-		}
-	}
-}
-
-// An old v1 object sits under another key: a v2 reader never sees it.
-func TestCheckpointKeyIsVersioned(t *testing.T) {
-	if !strings.Contains(processedFileCheckpointObjectKey(strings.Repeat("ab", 32)), "/"+fileCheckpointVersion+"/") {
-		t.Fatal("checkpoint key does not carry the processor version")
-	}
-}
-
-// A hit appends its file to exam.source like the extractor does: OD extracted,
-// OS reused keeps both, in upload order.
-func TestCheckpointHitAppendsExamSource(t *testing.T) {
-	current := map[string]any{"exams": map[string]any{"pentacam_corneal_tomography": map[string]any{
-		"source": []any{"od.pdf"}, "eyes": map[string]any{"OD": map[string]any{"k": 1.0}},
-	}}}
-	checkpoint := map[string]any{"exams": map[string]any{"pentacam_corneal_tomography": map[string]any{
-		"source": []any{"os.pdf"}, "eyes": map[string]any{"OS": map[string]any{"k": 2.0}},
-	}}}
-	merged, err := mergeFileCheckpointAnalysis(current, checkpoint)
-	if err != nil {
-		t.Fatal(err)
-	}
-	exam := merged["exams"].(map[string]any)["pentacam_corneal_tomography"].(map[string]any)
-	if fmt.Sprint(exam["source"]) != "[od.pdf os.pdf]" || len(exam["eyes"].(map[string]any)) != 2 {
-		t.Fatalf("source %v eyes %v", exam["source"], exam["eyes"])
-	}
-}
-
 // The checkpoint keeps only the eyes this file wrote, not what earlier files
 // of the upload put in the same exam (per-eye writers such as Pentacam).
 func TestCheckpointKeepsOnlyEyesTheFileWrote(t *testing.T) {
@@ -205,5 +157,69 @@ func TestCheckpointKeepsOnlyEyesTheFileWrote(t *testing.T) {
 	}
 	if buildAnalysisForFileCheckpoint(analysis, retinaFile("OS"), "pentacam_corneal_tomography", "OS", snapshotEyes(analysis), 0) != nil {
 		t.Fatal("a file that wrote no eye must not be checkpointed")
+	}
+}
+
+// The operator's reuse choice only ever turns reuse off: a file outside the
+// set is extracted even with a usable result, and a file inside it without
+// one is extracted too (never skipped).
+func TestCheckpointReuseSelection(t *testing.T) {
+	file := retinaFile("OD")
+	storage := newMemoryStorage()
+	repository := &fileStorage.Repository{API: storage, Bucket: "bucket"}
+	saved := &checkpointer{storage: repository}
+	outcome := fileOutcome{examType: "fundus_retinography", eye: "OD", status: progress.FileExtracted}
+	if _, err := saved.save(context.Background(), file, outcome, completeRetinaAnalysis(), extractionStart{}); err != nil {
+		t.Fatal(err)
+	}
+	other := file
+	other.Metadata.SHA256 = strings.Repeat("cd", 32)
+	for _, test := range []struct {
+		name     string
+		file     UploadedFile
+		reusable map[string]bool
+		miss     string
+	}{
+		{"absent selection reuses", file, nil, ""},
+		{"chosen for reuse", file, map[string]bool{file.Metadata.SHA256: true}, ""},
+		{"not chosen: extracted", file, map[string]bool{}, "selected"},
+		{"chosen without result: extracted", other, map[string]bool{other.Metadata.SHA256: true}, "not_found"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reused, miss, err := (&checkpointer{storage: repository, reusable: test.reusable}).reuse(context.Background(), test.file, map[string]any{"exams": map[string]any{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (reused != nil) != (test.miss == "") || miss != test.miss {
+				t.Fatalf("reused=%v miss=%q; want miss %q", reused != nil, miss, test.miss)
+			}
+		})
+	}
+}
+
+// /check answers "processed" only when the analysis would reuse the result:
+// the classification sent with it is part of the rule.
+func TestCheckFileCheckpointsAppliesReuseRule(t *testing.T) {
+	file := retinaFile("OD")
+	storage := newMemoryStorage()
+	repository := &fileStorage.Repository{API: storage, Bucket: "bucket"}
+	outcome := fileOutcome{examType: "fundus_retinography", eye: "OD", status: progress.FileExtracted}
+	if _, err := (&checkpointer{storage: repository}).save(context.Background(), file, outcome, completeRetinaAnalysis(), extractionStart{}); err != nil {
+		t.Fatal(err)
+	}
+	for eye, want := range map[string]string{"OD": progress.CheckpointProcessed, "OS": progress.CheckpointNew} {
+		body, _ := json.Marshal(map[string]any{
+			"files":           []map[string]string{{"filename": "doc.jpg", "sha256": file.Metadata.SHA256}},
+			"classifications": []map[string]string{{"sha256": file.Metadata.SHA256, "examType": "fundus_retinography", "eye": eye}},
+		})
+		recorder := httptest.NewRecorder()
+		Handler{Storage: repository}.CheckFileCheckpoints(recorder, httptest.NewRequest(http.MethodPost, "/api/file-checkpoints/check", bytes.NewReader(body)))
+		var response struct{ Files []fileCheckpointLookupResult }
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil || len(response.Files) != 1 {
+			t.Fatalf("%s: %d %s", eye, recorder.Code, recorder.Body)
+		}
+		if response.Files[0].Status != want {
+			t.Fatalf("declared %s: status %q, want %q", eye, response.Files[0].Status, want)
+		}
 	}
 }

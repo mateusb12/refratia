@@ -47,7 +47,7 @@ func DetectEye(ctx context.Context, data []byte) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		text, err := runTesseractTextPSM(ctx, encoded, 11)
+		text, err := ocr.Recognize(ctx, encoded, 11, "", false)
 		if err != nil {
 			return "", err
 		}

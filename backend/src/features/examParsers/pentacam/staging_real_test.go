@@ -4,15 +4,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
-// Real documents live in the gitignored frontend/data folder; absent -> skip.
 // Every Pentacam prints the ABCD staging line under the chart of the topometric screen.
 func TestReadStagingFromRealDocuments(t *testing.T) {
-	files, _ := filepath.Glob("../../../../../frontend/data/*/PENTACAM*.pdf")
-	if len(files) == 0 {
-		t.Skip("no real Pentacam documents available")
-	}
+	files := testcorpus.Glob(t, "*/PENTACAM*.pdf")
 	for _, f := range files {
 		staging, _ := cachedExtractPDF(t, f)["abcd_keratoconus_staging"].(map[string]any)
 		got, _ := staging["staging"].(string)

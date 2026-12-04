@@ -6,10 +6,12 @@ import {
   GitBranch,
   ArrowRight,
 } from 'lucide-react'
-import { formatLongDatePtBR } from '../../shared/date'
+import { formatDateLong } from '../../shared/date'
 import { Eyebrow } from '../../shared/ui'
+import { FLOW_B_MIN_AGE, FLOW_C_MIN_AGE, MIN_PROTOCOL_AGE } from './clinicalFlow'
+import { EXAM_WINDOW_MONTHS, LASER } from './protocolDecision'
 
-const protocolRevisionDate = '2026-10-17T00:00:00Z'
+const protocolRevisionDate = '2026-10-17'
 
 function ProtocolSection({
   eyebrow,
@@ -50,7 +52,7 @@ export default function ProtocolPage() {
             <div>
               <Eyebrow>DOCUMENTO CLÍNICO</Eyebrow>
               <h2 className="mb-0 mt-1 font-display text-2xl">Protocolo RefratIA</h2>
-              <p className="mb-0 mt-2 text-base font-semibold text-primary">Revisão de {formatLongDatePtBR(protocolRevisionDate)} · itens 1 a 78</p>
+              <p className="mb-0 mt-2 text-base font-semibold text-primary">Revisão de {formatDateLong(protocolRevisionDate)} · itens 1 a 78</p>
             </div>
           </div>
         </div>
@@ -103,7 +105,7 @@ export default function ProtocolPage() {
             <tbody>
               {[
                 ['Refratometria', 'Esfera, cilindro e eixo; registrar se foi dinâmica, estática ou autorrefratometria', 'Equivalente esférico, K final e cálculo da ablação'],
-                ['Cadastro / identificação do paciente', 'Idade, nome, nascimento e datas dos documentos', 'Escolha do fluxo, conferência de identidade e janela máxima de 4 meses entre exames'],
+                ['Cadastro / identificação do paciente', 'Idade, nome, nascimento e datas dos documentos', `Escolha do fluxo, conferência de identidade e janela máxima de ${EXAM_WINDOW_MONTHS} meses entre exames`],
                 ['Pentacam', 'K1, K2, Km; paquimetria; BAD-D; ARTmax; ISV, IVA, IHA, KI, CKI, IHD; TKC; ACD; coma em 4 mm; Z40; PNS; QI', 'Segurança corneana, risco de ectasia, LER/PTA, lente fácica e informações para LIO'],
                 ['Biômetro óptico (Haigis/LS900 ou equivalente)', 'K1, K2, Km e astigmatismo da biometria', 'Cálculo de K e escolha de LIO tórica ou não tórica no Fluxo C'],
                 ['Microscopia especular (Nidek)', 'Contagem de células endoteliais', 'Elegibilidade para lente fácica e condição da indicação no Fluxo C'],
@@ -127,9 +129,9 @@ export default function ProtocolPage() {
       <ProtocolSection eyebrow="FLUXO DE DECISÃO" title="Triagem por idade e cascata clínica">
         <div className="grid gap-3 sm:grid-cols-3">
           {[
-            ['Fluxo A', '18 a 39 anos', 'Avaliação de correção refrativa, córnea e lente fácica.'],
-            ['Fluxo B', '40 a 54 anos', 'Fluxo de presbiopia, com alternativas de correção compatíveis.'],
-            ['Fluxo C', '55 anos ou mais', 'Avaliação de cristalino, LIO e alternativas para o perfil do paciente.'],
+            ['Fluxo A', `${MIN_PROTOCOL_AGE} a ${FLOW_B_MIN_AGE - 1} anos`, 'Avaliação de correção refrativa, córnea e lente fácica.'],
+            ['Fluxo B', `${FLOW_B_MIN_AGE} a ${FLOW_C_MIN_AGE - 1} anos`, 'Fluxo de presbiopia, com alternativas de correção compatíveis.'],
+            ['Fluxo C', `${FLOW_C_MIN_AGE} anos ou mais`, 'Avaliação de cristalino, LIO e alternativas para o perfil do paciente.'],
           ].map(([flow, age, description]) => (
             <div className="rounded-xl border border-border bg-surface-muted p-4" key={flow}>
               <strong className="flex items-center gap-2 text-primary"><GitBranch size={16} />{flow}</strong>
@@ -138,7 +140,7 @@ export default function ProtocolPage() {
             </div>
           ))}
         </div>
-        <p className="mb-0 mt-4">Pacientes com menos de 18 anos ficam fora do escopo do protocolo.</p>
+        <p className="mb-0 mt-4">Pacientes com menos de {MIN_PROTOCOL_AGE} anos ficam fora do escopo do protocolo.</p>
         <ul className="mt-4 space-y-3 pl-0">
           <Rule>Ceratocone confirmado encerra a cascata; suspeita gera observação para revisão.</Rule>
           <Rule>PTA, LER, K final, ACD, endotélio e demais limites são avaliados apenas quando os dados necessários estão disponíveis.</Rule>
@@ -150,9 +152,9 @@ export default function ProtocolPage() {
         <div className="mx-auto grid w-full max-w-[940px] gap-4 sm:grid-cols-2">
           {[
             ['Bloqueia o caso', 'Os documentos não podem ser confirmados como pertencentes ao mesmo paciente.', 'danger'],
-            ['Fica pendente', 'Falta um exame necessário ou ele está fora da janela de 4 meses em relação ao Pentacam.', 'warning'],
+            ['Fica pendente', `Falta um exame necessário ou ele está fora da janela de ${EXAM_WINDOW_MONTHS} meses em relação ao Pentacam.`, 'warning'],
             ['Apenas registra', 'Uma dúvida em um número clínico, ou um dado informativo como coma, PNS, Z40, OCT e retinografia, gera observação e não interrompe o fluxo.', 'neutral'],
-            ['Fora do escopo', 'Pacientes com menos de 18 anos não entram na cascata automática do protocolo.', 'neutral'],
+            ['Fora do escopo', `Pacientes com menos de ${MIN_PROTOCOL_AGE} anos não entram na cascata automática do protocolo.`, 'neutral'],
           ].map(([title, description, tone]) => (
             <div className="rounded-xl border border-border bg-surface-muted p-4" key={title}>
               <strong className={[
@@ -168,8 +170,8 @@ export default function ProtocolPage() {
       <ProtocolSection eyebrow="MUDANÇAS DESTA REVISÃO" title="O que mudou no protocolo">
         <ul className="mt-0 space-y-3 pl-0">
           <Rule>O coma deixou de ter limite de aprovação ou reprovação. Agora é apenas registrado, na zona de 4 mm, sem bloquear a conduta.</Rule>
-          <Rule>LASIK e PRK passam a ser calculados juntos abaixo de 12 D. Não existe mais corte de 6 D separando as duas técnicas; a escolha fica com o cirurgião.</Rule>
-          <Rule>A espessura do flap do LASIK passou para 90 µm.</Rule>
+          <Rule>LASIK e PRK passam a ser calculados juntos abaixo de {LASER.phakicSE} D. Não existe mais corte de 6 D separando as duas técnicas; a escolha fica com o cirurgião.</Rule>
+          <Rule>A espessura do flap do LASIK passou para {LASER.flapUm} µm.</Rule>
           <Rule>A profundidade da ablação passou a usar a fórmula de Munnerlyn, com a zona óptica como variável.</Rule>
           <Rule>PNS, Z40 e pupila escotópica passaram a ser registrados como informações, sem criar bloqueios por si só.</Rule>
         </ul>

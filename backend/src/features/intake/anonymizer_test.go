@@ -3,10 +3,12 @@ package intake
 import (
 	"bytes"
 	"image"
-	"image/color"
+	"image/draw"
 	"image/png"
 	"strings"
 	"testing"
+
+	pdfutil "refratia/backend/src/shared/pdf"
 )
 
 func TestAnonymizerMasksLabeledIdentityAndFilenameToken(t *testing.T) {
@@ -22,34 +24,31 @@ func TestAnonymizerMasksLabeledIdentityAndFilenameToken(t *testing.T) {
 	}
 }
 
+// The anonymized upload must be pixels only: one page per image, at the
+// image's size, and no text layer a model could read identity from.
 func TestImagesToPDFIsRasterOnly(t *testing.T) {
 	img := image.NewRGBA(image.Rect(0, 0, 20, 10))
-	for y := 0; y < 10; y++ {
-		for x := 0; x < 20; x++ {
-			img.Set(x, y, color.White)
-		}
-	}
+	draw.Draw(img, img.Bounds(), image.White, image.Point{}, draw.Src)
 	var pngData bytes.Buffer
 	if err := png.Encode(&pngData, img); err != nil {
 		t.Fatal(err)
 	}
-	pdfData, err := imagesToPDF([][]byte{pngData.Bytes()})
+	pdfData, err := imagesToPDF([][]byte{pngData.Bytes(), pngData.Bytes()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.HasPrefix(pdfData, []byte("%PDF-1.4")) {
-		t.Fatalf("not a PDF: %q", pdfData[:min(20, len(pdfData))])
+	pages, text, err := pdfutil.Inspect(t.Context(), pdfData)
+	if err != nil || pages != 2 || strings.TrimSpace(text) != "" {
+		t.Fatalf("pages=%d text=%q err=%v; want 2 pages, no text", pages, text, err)
 	}
-	if strings.Contains(string(pdfData), "Nome") {
-		t.Fatal("raster PDF unexpectedly contains an identity text layer")
+	rendered, err := pdfutil.RenderPageAtDPI(t.Context(), pdfData, 1, 72)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
+	page, _, err := image.Decode(bytes.NewReader(rendered))
+	if err != nil || page.Bounds().Dx() != 20 || page.Bounds().Dy() != 10 {
+		t.Fatalf("rendered page %v (err %v); want 20x10", page.Bounds(), err)
 	}
-	return b
 }
 
 func TestLooksLikeDateRejectsMisreadTimes(t *testing.T) {

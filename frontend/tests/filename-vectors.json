@@ -1,0 +1,79 @@
+{
+  "PENTACAM__OD__MARIA_SILVA__20260101_120000.pdf": {
+    "examType": "pentacam_corneal_tomography",
+    "eye": "OD"
+  },
+  "PENTACAM__OE__MARIA__20260101_1200.pdf": {
+    "examType": "pentacam_corneal_tomography",
+    "eye": "OS"
+  },
+  "MICROSCOPIA_ESPECULAR__OD__MARIA__abcd1234__20260101_120000.jpg": {
+    "examType": "specular_microscopy",
+    "eye": "AO"
+  },
+  "EYESUITE__AO__JOAO_FRANCISCO__20260828_1636.pdf": {
+    "examType": "iol_calculation",
+    "eye": "AO"
+  },
+  "EXAME__OD__MARIA__20260101_120000.pdf": null,
+  "BIO__OD__X__Y.pdf": {
+    "examType": "iol_calculation",
+    "eye": "OD"
+  },
+  "PENTACAM__XX__MARIA__20260101_120000.pdf": null,
+  "AUTO AO MARIA GORETE.pdf": {
+    "examType": "refractometry",
+    "eye": "AO"
+  },
+  "AUTO REFRACAO AO GUSTAVO GOMES.jpeg": {
+    "examType": "refractometry",
+    "eye": "AO"
+  },
+  "BIOMETRIA AO GUSTAVO GOMES.pdf": {
+    "examType": "iol_calculation",
+    "eye": "AO"
+  },
+  "BIO SRK-T AO ADEMILDO.pdf": {
+    "examType": "iol_calculation",
+    "eye": "AO"
+  },
+  "MICROSCOPIA ESPECULAR AO GUSTAVO GOMES.jpeg": {
+    "examType": "specular_microscopy",
+    "eye": "AO"
+  },
+  "MICROSCOPIA AO MARIA GORETE.jpeg": {
+    "examType": "specular_microscopy",
+    "eye": "AO"
+  },
+  "MICROSCOPIA ESPECULAR.jpeg": {
+    "examType": "specular_microscopy",
+    "eye": "AO"
+  },
+  "pentacam oe maria.pdf": {
+    "examType": "pentacam_corneal_tomography",
+    "eye": "OS"
+  },
+  "RETINA_OD_JOAO.jpg": {
+    "examType": "fundus_retinography",
+    "eye": "OD"
+  },
+  "CORNEA OD foto.jpg": {
+    "examType": "anterior_segment_photo",
+    "eye": "OD"
+  },
+  "TOPOGRAFIA OE.pdf": {
+    "examType": "corneal_topography_other",
+    "eye": "OS"
+  },
+  "OCT-OD-joao.pdf": {
+    "examType": "oct_retina",
+    "eye": "OD"
+  },
+  "AUTO BIOMETRIA OD.pdf": {
+    "examType": "refractometry",
+    "eye": "OD"
+  },
+  "PENTACAM.pdf": null,
+  "BIOGRAFIA OD.pdf": null,
+  "random.pdf": null
+}

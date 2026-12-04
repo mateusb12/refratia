@@ -8,25 +8,11 @@ import (
 	"image/png"
 	"regexp"
 	"strconv"
-
-	pdfutil "refratia/backend/src/shared/pdf"
 )
 
 var pentacamNonDigit = regexp.MustCompile(`[^0-9]`)
 
 func readPentacamBADDDeterministic(
-	ctx context.Context,
-	pdf []byte,
-	pageNumber int,
-) (float64, bool) {
-	page, err := pdfutil.RenderPageAtDPI(ctx, pdf, pageNumber, 300)
-	if err != nil {
-		return 0, false
-	}
-	return readPentacamBADDDeterministicFromPage(ctx, page)
-}
-
-func readPentacamBADDDeterministicFromPage(
 	ctx context.Context,
 	page []byte,
 ) (float64, bool) {

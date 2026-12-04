@@ -2,7 +2,6 @@ package intake
 
 type FileMetadata struct {
 	Filename          string `json:"filename"`
-	OriginalFilename  string `json:"originalFilename,omitempty"`
 	CanonicalFilename string `json:"canonicalFilename,omitempty"`
 	ContentType       string `json:"contentType"`
 	Size              int64  `json:"size"`

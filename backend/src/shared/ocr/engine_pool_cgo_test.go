@@ -5,26 +5,20 @@ package ocr
 import (
 	"context"
 	"errors"
-	"os"
 	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	pdfutil "refratia/backend/src/shared/pdf"
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // Many more callers than engines, a third of them canceled while waiting:
 // every completed read equals the uncontended one, canceled callers get the
 // context error, and every engine is back in the pool afterwards.
 func TestEnginePoolUnderContentionAndCancel(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	pdfData, readError := os.ReadFile("../../../../frontend/data/maria-gorete/PENTACAM OD MARIA GORETE.pdf")
-	if readError != nil {
-		t.Skip(readError)
-	}
+	pdfData := testcorpus.Read(t, "maria-gorete/PENTACAM OD MARIA GORETE.pdf")
 	pagePNG, renderError := pdfutil.RenderPageAtDPI(context.Background(), pdfData, 1, 100)
 	if renderError != nil {
 		t.Fatal(renderError)

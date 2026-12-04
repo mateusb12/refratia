@@ -540,7 +540,7 @@ none
 - francisco: patient.birth_date
 - maria-gorete: maria-gorete/refractometry.AO :: identity.birth_date
 
-106 ground-truth fields have no app JSON path (not scored; see _field_spec.json).
+106 ground-truth fields have no app JSON path (not scored; see backend/src/features/fileIdentification/extractionfields/field_spec.json).
 
 ## Regressions
 

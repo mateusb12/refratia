@@ -1,20 +1,6 @@
 package extractionfields
 
-import (
-	"bytes"
-	"os"
-	"testing"
-)
-
-func TestSpecCopyMatchesGroundTruthSpec(t *testing.T) {
-	src, err := os.ReadFile("../../../../benchmark/groundtruth/_field_spec.json")
-	if err != nil {
-		t.Skip("ground truth spec not present")
-	}
-	if !bytes.Equal(src, specJSON) {
-		t.Fatal("field_spec.json drifted from benchmark/groundtruth/_field_spec.json; copy it again")
-	}
-}
+import "testing"
 
 func eyeExam(key string, eye map[string]any) map[string]any {
 	return map[string]any{"eyes": map[string]any{"OD": eye}}

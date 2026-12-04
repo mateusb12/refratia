@@ -58,13 +58,12 @@ func TestPentacamCheckpointTKC(t *testing.T) {
 
 // pentacamHintedDoc runs the Pentacam exam writer with the extractor's hints,
 // so the diagnostics come from the real validation path.
-func pentacamHintedDoc(name, sha, eye string, payload map[string]any, hints ...extractionfields.Hint) boundaryDoc {
+func pentacamHintedDoc(name, sha, eye string, payload map[string]any, fieldHintList ...extractionfields.Hint) boundaryDoc {
 	return boundaryDoc{
 		file: pentacamFile(name, sha, eye), examType: "pentacam_corneal_tomography", eye: eye,
-		write: func(analysis map[string]any, file UploadedFile) error {
-			defer validateTouchedEyes(analysis, file, snapshotEyes(analysis))
+		write: func(analysis map[string]any, file UploadedFile, hints fieldHints) error {
 			mergeLocalPentacamExam(analysis, eye, file.Metadata.Filename, payload)
-			setFieldHints(analysis, "pentacam_corneal_tomography", eye, hints)
+			hints.add("pentacam_corneal_tomography", eye, fieldHintList)
 			return nil
 		},
 	}

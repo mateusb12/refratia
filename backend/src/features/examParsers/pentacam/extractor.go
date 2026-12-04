@@ -3,7 +3,9 @@ package pentacam
 import (
 	"context"
 	"image"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +37,14 @@ type pentacamPageLayout struct {
 	z31            int
 }
 
+func pentacamFieldKeys(fields []pentacamDocumentField) []string {
+	keys := make([]string, len(fields))
+	for i, field := range fields {
+		keys[i] = field.Key
+	}
+	return keys
+}
+
 // pentacamPageLayoutFromScreens derives the layout from the detected screens
 // instead of the page count (9, 11 and 12 page reports all exist).
 func pentacamPageLayoutFromScreens(screens map[Screen]int) pentacamPageLayout {
@@ -57,12 +67,6 @@ func ExtractPDF(executionContext context.Context, data []byte) (map[string]any, 
 // ExtractPDFWithHints is ExtractPDF plus the per-field extractor hints that
 // feed the C4 diagnostics (strategy, screen, page, bbox, not_applicable).
 func ExtractPDFWithHints(executionContext context.Context, data []byte) (map[string]any, []FieldHint, error) {
-	return extractPDF(executionContext, data, true)
-}
-
-// extractPDF is kept behind the same parser interface so benchmarks can
-// compare an experimental execution strategy without creating a second parser.
-func extractPDF(executionContext context.Context, data []byte, parallelRender bool) (map[string]any, []FieldHint, error) {
 	pages := map[int][]byte{}
 
 	progress.Report(
@@ -99,66 +103,22 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 		}
 	}
 
-	if parallelRender {
-		rendered, errorValue := parallelwork.Map(executionContext, renderPages, 3, func(executionContext context.Context, page int) ([]byte, error) {
-			taskIdentifier, taskLabel := pentacamRenderTask(page)
-			progress.ReportTask(
-				executionContext,
-				taskIdentifier,
-				taskLabel,
-				progress.TaskStatusRunning,
-				0,
-			)
-
-			renderedPage, errorValue := pdfutil.RenderPageAtDPI(executionContext, data, page, 450)
-			if errorValue != nil {
-				progress.ReportTask(
-					executionContext,
-					taskIdentifier,
-					taskLabel,
-					progress.TaskStatusFailed,
-					100,
-				)
-				return nil, errorValue
-			}
-
-			progress.ReportTask(
-				executionContext,
-				taskIdentifier,
-				taskLabel,
-				progress.TaskStatusCompleted,
-				100,
-			)
-			return renderedPage, nil
-		})
+	rendered, errorValue := parallelwork.Map(executionContext, renderPages, 3, func(executionContext context.Context, page int) ([]byte, error) {
+		taskIdentifier, taskLabel := pentacamRenderTask(page)
+		progress.ReportTask(executionContext, taskIdentifier, taskLabel, progress.TaskStatusRunning, 0)
+		renderedPage, errorValue := pdfutil.RenderPageAtDPI(executionContext, data, page, 450)
 		if errorValue != nil {
-			return nil, nil, errorValue
+			progress.ReportTask(executionContext, taskIdentifier, taskLabel, progress.TaskStatusFailed, 100)
+			return nil, errorValue
 		}
-		for index, page := range renderPages {
-			pages[page] = rendered[index]
-		}
-	} else {
-		for index, page := range renderPages {
-			progress.Report(
-				executionContext,
-				index*25/len(renderPages),
-				"pentacam",
-				"Renderizando páginas do Pentacam",
-			)
-
-			image, errorValue := pdfutil.RenderPageAtDPI(
-				executionContext,
-				data,
-				page,
-				450,
-			)
-
-			if errorValue != nil {
-				return nil, nil, errorValue
-			}
-
-			pages[page] = image
-		}
+		progress.ReportTask(executionContext, taskIdentifier, taskLabel, progress.TaskStatusCompleted, 100)
+		return renderedPage, nil
+	})
+	if errorValue != nil {
+		return nil, nil, errorValue
+	}
+	for index, page := range renderPages {
+		pages[page] = rendered[index]
 	}
 
 	progress.Report(
@@ -176,7 +136,10 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 			pageImages[page] = decoded
 		}
 	}
-	anchored, conflicts, vetoes := readAnchoredNative(executionContext, screensToPages(screens), pageImages, newNativeCtx(data, pageCount, pageImages))
+	anchored, conflicts, vetoes, errorValue := readAnchored(executionContext, screens, pageImages, newNativeCtx(data, pageCount, pageImages))
+	if errorValue != nil {
+		return nil, nil, errorValue
+	}
 	executionContext = withDecodedPageImages(executionContext, pages, pageImages)
 	// TKC is decided below with the focused reader, never by the generic flow
 	// (its dash is a hint, not a value).
@@ -214,6 +177,24 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	// provenance: which fallback reader produced each value that no anchored
 	// reading or conflict covers (strategy for the C4 diagnostics only).
 	provenance := map[string]FieldHint{}
+	// regionFailed: fields whose fixed-box OCR region failed (key -> page). The
+	// extraction carries on and a field still empty at the end is reported as
+	// unreadable rather than silently missing; only cancellation aborts.
+	regionFailed := map[string]int{}
+	regionFailure := func(page int, err error, keys ...string) error {
+		if err == nil {
+			return nil
+		}
+		if ctxErr := executionContext.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		for _, key := range keys {
+			if _, seen := regionFailed[key]; !seen {
+				regionFailed[key] = page
+			}
+		}
+		return nil
+	}
 	track := func(strategy string, page int, step func()) {
 		before := make(map[string]any, len(values))
 		for key, value := range values {
@@ -245,7 +226,7 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 
 		ocrTexts, errorValue := extractOCRTextsFromRegion(executionContext, pages[page], ocrRegion)
 		if errorValue != nil {
-			return errorValue
+			return regionFailure(page, errorValue, pentacamFieldKeys(documentFields)...)
 		}
 
 		for _, field := range documentFields {
@@ -284,12 +265,14 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	// Página 4 — córnea anterior.
-	_ = read(layout.anteriorCornea, pentacamOCRRegion{X: 250, Y: 1240, W: 500, H: 310}, []pentacamDocumentField{
+	if errorValue := read(layout.anteriorCornea, pentacamOCRRegion{X: 250, Y: 1240, W: 500, H: 310}, []pentacamDocumentField{
 		{"k1_d", `\b(?:k1|ki)\b`, true},
 		{"k2_d", `\bk2\b`, true},
 		{"km_d", `\bkm\b`, true},
 		{"astigmatism_d", `\bastig\w*`, true},
-	})
+	}); errorValue != nil {
+		return nil, nil, errorValue
+	}
 
 	progress.Report(
 		executionContext,
@@ -299,7 +282,9 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	// Página 8 — paquimetria.
-	_ = read(layout.pachymetry, pentacamOCRRegion{X: 1550, Y: 1400, W: 700, H: 350}, nil)
+	if errorValue := read(layout.pachymetry, pentacamOCRRegion{X: 1550, Y: 1400, W: 700, H: 350}, nil); errorValue != nil {
+		return nil, nil, errorValue
+	}
 
 	progress.Report(
 		executionContext,
@@ -309,21 +294,20 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	// Página 9 — índices topométricos.
-	var topometricOCRTexts []string
-	if len(pages[layout.topometric]) > 0 && !hasAll("isv", "iva", "iha", "ki", "cki", "tkc") {
-		topometricOCRTexts, _ = extractOCRTextsFromRegion(
-			executionContext,
-			pages[layout.topometric],
-			pentacamOCRRegion{X: 730, Y: 2160, W: 450, H: 330},
-		)
-	}
-
 	topometricDocumentFields := []pentacamDocumentField{
 		{"isv", `\b(?:isv|15v)\b`, false},
 		{"iva", `\biva\b`, true},
 		{"iha", `\biha\b`, true},
 		{"ki", `\bk[i1l]\b`, true},
 		{"cki", `\bcki\b`, true},
+	}
+	topometricKeys := pentacamFieldKeys(topometricDocumentFields)
+	var topometricOCRTexts []string
+	if len(pages[layout.topometric]) > 0 && !hasAll(append(topometricKeys, "tkc")...) {
+		topometricOCRTexts, errorValue = extractOCRTextsFromRegion(executionContext, pages[layout.topometric], pentacamOCRRegion{X: 730, Y: 2160, W: 450, H: 330})
+		if errorValue = regionFailure(layout.topometric, errorValue, topometricKeys...); errorValue != nil {
+			return nil, nil, errorValue
+		}
 	}
 
 	track("region_text", layout.topometric, func() {
@@ -341,7 +325,11 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	})
 
 	if !hasAll("ihd") {
-		if value, ok := readPentacamIHDFromRenderedPage(executionContext, pages[layout.topometric]); ok {
+		value, ok, errorValue := readPentacamIHD(executionContext, pages[layout.topometric])
+		if errorValue = regionFailure(layout.topometric, errorValue, "ihd"); errorValue != nil {
+			return nil, nil, errorValue
+		}
+		if ok {
 			values["ihd"] = value
 			provenance["ihd"] = FieldHint{Spec: valueKeySpec["ihd"], Status: "valid", Stage: "recognition", Strategy: "ihd_rendered"}
 		}
@@ -371,7 +359,9 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	// Página 11 — BAD-D.
-	_ = read(layout.badd, pentacamOCRRegion{X: 1600, Y: 2110, W: 330, H: 130}, nil)
+	if errorValue := read(layout.badd, pentacamOCRRegion{X: 1600, Y: 2110, W: 330, H: 130}, nil); errorValue != nil {
+		return nil, nil, errorValue
+	}
 
 	progress.Report(
 		executionContext,
@@ -381,9 +371,11 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	// Página 10 — Z40 6 mm.
-	_ = read(layout.z40, pentacamOCRRegion{X: 1970, Y: 2050, W: 460, H: 150}, []pentacamDocumentField{
+	if errorValue := read(layout.z40, pentacamOCRRegion{X: 1970, Y: 2050, W: 460, H: 150}, []pentacamDocumentField{
 		{"z40_6mm_um", `\bz40\b`, true},
-	})
+	}); errorValue != nil {
+		return nil, nil, errorValue
+	}
 
 	progress.Report(
 		executionContext,
@@ -393,13 +385,15 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	// Página 10 — profundidade da câmara anterior INTERNA.
-	_ = read(layout.acd, pentacamOCRRegion{X: 1990, Y: 2370, W: 440, H: 180}, []pentacamDocumentField{
+	if errorValue := read(layout.acd, pentacamOCRRegion{X: 1990, Y: 2370, W: 440, H: 180}, []pentacamDocumentField{
 		{
 			"acd_internal_mm",
 			`(?:prof|pot)\w*\W*cam\w*\W*ant\w*\W*\(?int`,
 			true,
 		},
-	})
+	}); errorValue != nil {
+		return nil, nil, errorValue
+	}
 
 	progress.Report(
 		executionContext,
@@ -409,9 +403,11 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	// Página 11 — ARTmax.
-	_ = read(layout.badd, pentacamOCRRegion{X: 1490, Y: 1420, W: 300, H: 150}, []pentacamDocumentField{
+	if errorValue := read(layout.badd, pentacamOCRRegion{X: 1490, Y: 1420, W: 300, H: 150}, []pentacamDocumentField{
 		{"art_max", `\bartmax\b`, false},
-	})
+	}); errorValue != nil {
+		return nil, nil, errorValue
+	}
 
 	progress.Report(
 		executionContext,
@@ -421,9 +417,11 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	// Página 12 — Z31 da coluna 5 mm.
-	_ = read(layout.z31, pentacamOCRRegion{X: 1000, Y: 1500, W: 200, H: 170}, []pentacamDocumentField{
+	if errorValue := read(layout.z31, pentacamOCRRegion{X: 1000, Y: 1500, W: 200, H: 170}, []pentacamDocumentField{
 		{"z31_5mm_um", `\bz31\W*\(?coma\w*\)?`, true},
-	})
+	}); errorValue != nil {
+		return nil, nil, errorValue
+	}
 
 	// Segunda passada: célula numérica exata, sem inferência de decimal.
 	progress.Report(
@@ -433,24 +431,37 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 		"Lendo células numéricas",
 	)
 
-	track("cell_ocr", 0, func() { fillPentacamFocusedCells(executionContext, pages, values, layout, anchored) })
+	track("cell_ocr", 0, func() {
+		errorValue = fillPentacamFocusedCells(executionContext, pages, values, layout, anchored, regionFailure)
+	})
+	if errorValue != nil {
+		return nil, nil, errorValue
+	}
 
 	if _, hasThinnestPachymetry := values["thinnest_um"]; !hasThinnestPachymetry {
-		if value, ok := readPentacamThinnestPachymetryFromRenderedPage(executionContext, pages[layout.pachymetry]); ok {
+		value, ok, errorValue := readPentacamThinnestPachymetry(executionContext, pages[layout.pachymetry])
+		if errorValue = regionFailure(layout.pachymetry, errorValue, "thinnest_um"); errorValue != nil {
+			return nil, nil, errorValue
+		}
+		if ok {
 			values["thinnest_um"] = value
 			provenance["thinnest_um"] = FieldHint{Spec: valueKeySpec["thinnest_um"], Status: "valid", Stage: "recognition", Strategy: "thinnest_rendered"}
 		}
 	}
 
 	if _, hasThinnestPachymetry := values["thinnest_um"]; !hasThinnestPachymetry {
-		if value, ok := readPentacamThinnestPachymetryAdaptiveFromPage(executionContext, pages[layout.pachymetry]); ok {
+		if value, ok := readPentacamThinnestPachymetryAdaptive(executionContext, pages[layout.pachymetry]); ok {
 			values["thinnest_um"] = value
 			provenance["thinnest_um"] = FieldHint{Spec: valueKeySpec["thinnest_um"], Status: "valid", Stage: "recognition", Strategy: "thinnest_adaptive"}
 		}
 	}
 
 	if !hasAll("acd_internal_mm") {
-		if value, ok := readPentacamACDFromPage(executionContext, pages[layout.acd]); ok {
+		value, ok, errorValue := readPentacamACD(executionContext, pages[layout.acd])
+		if errorValue = regionFailure(layout.acd, errorValue, "acd_internal_mm"); errorValue != nil {
+			return nil, nil, errorValue
+		}
+		if ok {
 			values["acd_internal_mm"] = value
 			provenance["acd_internal_mm"] = FieldHint{Spec: valueKeySpec["acd_internal_mm"], Status: "valid", Stage: "recognition", Strategy: "acd_rendered"}
 		}
@@ -481,7 +492,7 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	// well-formed but wrong values (a lone digit) when the cell was clipped.
 	// Only the reader that proves the decimal separator in the pixels stays.
 	if !hasAll("bad_d") {
-		if value, ok := readPentacamBADDDeterministicFromPage(executionContext, pages[layout.badd]); ok {
+		if value, ok := readPentacamBADDDeterministic(executionContext, pages[layout.badd]); ok {
 			values["bad_d"] = value
 			provenance["bad_d"] = FieldHint{Spec: valueKeySpec["bad_d"], Status: "valid", Stage: "recognition", Strategy: "badd_deterministic"}
 		}
@@ -497,7 +508,7 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	if current, hasK1Value := values["k1_d"]; !hasK1Value || current == nil {
-		if value, ok := readPentacamK1DeterministicFromPage(executionContext, pages[layout.anteriorCornea]); ok {
+		if value, ok := readPentacamK1Deterministic(executionContext, pages[layout.anteriorCornea]); ok {
 			values["k1_d"] = value
 			provenance["k1_d"] = FieldHint{Spec: valueKeySpec["k1_d"], Status: "valid", Stage: "recognition", Strategy: "k1_deterministic"}
 		}
@@ -513,7 +524,7 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	// Rescue determinístico tolerante a pequenas variações de layout.
 	// Executa somente quando o caminho local principal ainda deixou gap.
 	if current, hasK1Value := values["k1_d"]; !hasK1Value || current == nil {
-		if value, ok := readPentacamK1AdaptiveFromPage(executionContext, pages[layout.anteriorCornea]); ok {
+		if value, ok := readPentacamK1Adaptive(executionContext, pages[layout.anteriorCornea]); ok {
 			values["k1_d"] = value
 			provenance["k1_d"] = FieldHint{Spec: valueKeySpec["k1_d"], Status: "valid", Stage: "recognition", Strategy: "k1_adaptive"}
 		}
@@ -527,7 +538,7 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	)
 
 	if current, hasInternalChamberDepthValue := values["acd_internal_mm"]; !hasInternalChamberDepthValue || current == nil {
-		if value, ok := readPentacamACDAdaptiveFromPage(executionContext, pages[layout.acd]); ok {
+		if value, ok := readPentacamACDAdaptive(executionContext, pages[layout.acd]); ok {
 			values["acd_internal_mm"] = value
 			provenance["acd_internal_mm"] = FieldHint{Spec: valueKeySpec["acd_internal_mm"], Status: "valid", Stage: "recognition", Strategy: "acd_adaptive"}
 		}
@@ -572,6 +583,18 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 	}
 
 	conflicts = append(conflicts, crossCheckAstigmatism(values)...)
+
+	// Failed regions only explain fields nothing else filled or described;
+	// they go first so any other hint for the same spec wins the merge.
+	var hints []FieldHint
+	for _, key := range slices.Sorted(maps.Keys(regionFailed)) {
+		spec := valueKeySpec[key]
+		if values[key] != nil || spec == "" || slices.ContainsFunc(conflicts, func(c FieldHint) bool { return c.Spec == spec }) {
+			continue
+		}
+		hints = append(hints, FieldHint{Spec: spec, Status: "unreadable", Stage: "recognition", Strategy: "region_ocr_failed", Page: regionFailed[key]})
+	}
+	hints = append(append(append(hints, provenanceHints(provenance, anchored, conflicts)...), buildHints(screens, anchored, conflicts)...), extraHints...)
 
 	return map[string]any{
 		"quality": values["qi"],
@@ -624,7 +647,7 @@ func extractPDF(executionContext context.Context, data []byte, parallelRender bo
 		"cataract_preop": map[string]any{
 			"total_corneal_z40_6mm_um": values["z40_6mm_um"],
 		},
-	}, append(append(provenanceHints(provenance, anchored, conflicts), buildHints(screens, anchored, conflicts)...), extraHints...), nil
+	}, hints, nil
 }
 
 // provenanceHints turns the fallback-reader strategies into hints, placed before
@@ -648,14 +671,12 @@ func provenanceHints(provenance map[string]FieldHint, anchored map[string]anchor
 	return hints
 }
 
-func screensToPages(screens map[Screen]int) map[Screen]int { return screens }
-
 // buildHints reports, for the C4 diagnostics, which strategy read each field
 // and which fields cannot exist because their screen is absent.
 func buildHints(screens map[Screen]int, anchored map[string]anchoredValue, conflicts []FieldHint) []FieldHint {
 	hints := append([]FieldHint(nil), conflicts...)
-	for _, found := range anchored {
-		hints = append(hints, found.Hint)
+	for _, key := range slices.Sorted(maps.Keys(anchored)) {
+		hints = append(hints, anchored[key].Hint)
 	}
 	for screen, fields := range screenSpecFields {
 		if screens[screen] != 0 {

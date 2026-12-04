@@ -1,13 +1,14 @@
-import { daysInMonth, isoDateOrNull } from '../../shared/date.ts'
-import { clinicalFlowForAnalysis, keratoconusForAnalysis, type ClinicalFlow } from './clinicalFlow.ts'
+import { examEye, fieldNumber, fieldValue, numberAt } from '../../shared/contracts/exam-contracts.ts'
+import { daysInMonth } from '../../shared/date.ts'
+import { MIN_PROTOCOL_AGE, clinicalFlowForAnalysis, examDates as datesOf, keratoconusForAnalysis, pentacamDates, sourcesOf, type ClinicalFlow } from './clinicalFlow.ts'
 
 // Protocolo_RefratIA_FINAL: the only place the Flow C thresholds live (p.5 §0.D(4), p.19 §7).
 export const ENDOTHELIAL_MIN_CELLS_MM2 = 2000
 export const TORIC_MIN_ASTIGMATISM_D = 0.75
-const EXAM_WINDOW_MONTHS = 4 // §0.C, item 40
+export const EXAM_WINDOW_MONTHS = 4 // §0.C, item 40
 
 // Flows A/B parameters (§2 p.8-11, §3 p.13-14). Every value is the protocol's; none is tuned here.
-const LASER = {
+export const LASER = {
   ler: 250, pta: 40, kMin: 34, kMax: 48, // LER ≥ 250 µm, PTA ≤ 40 %, 34 ≤ K_final ≤ 48 D
   flapUm: 90, dkLasik: 0.839, dkPrk: 0.775, munnerlynK: 1.275, oz: 6.5, ozReduced: 6.0, vertexM: 0.012,
   phakicSE: 12, hyperopiaReferralSE: 6, acdMin: 3.0, nightSE: 8, nightK: 35, residualCyl: 0.75, presbyAddD: 2,
@@ -37,7 +38,7 @@ export const CONDUTA = {
   conditionedGeneric: 'LIO Multifocal/EDOF — a considerar após avaliação endotelial',
   pending: 'Pendente — necessidade de repetir ou realizar o exame',
   keratoconus: 'Encaminhamento a especialista em córnea',
-  outOfScope: 'Fora do escopo do protocolo (menor de 18 anos)',
+  outOfScope: `Fora do escopo do protocolo (menor de ${MIN_PROTOCOL_AGE} anos)`,
   ambulatory: 'Encaminhamento ao ambulatório do cirurgião',
   presbyOutOfRange: 'Fora da faixa de literatura para Presbyond/PresbyLASIK',
   ring: 'Anel estromal + PRK',
@@ -45,6 +46,9 @@ export const CONDUTA = {
 // §8 closed vocabulary; several options in one eye are joined with "ou".
 const OPTION = { lasik: 'LASIK', prk: 'PRK', phakic: 'Lente fácica', bioptics: 'Lente fácica combinada com PRK (bioptics)', phakicToric: 'Lente fácica tórica', presbyond: 'Presbyond', customQ: 'Custom-Q/PresbyLASIK' } as const
 const NON_SURGICAL = new Set<string>([CONDUTA.pending, CONDUTA.keratoconus, CONDUTA.outOfScope, CONDUTA.ambulatory, CONDUTA.presbyOutOfRange])
+/** Outcomes that are not a surgical recommendation (null = not evaluated). */
+export const isNonSurgical = (conduta: string | null) => conduta === null || NON_SURGICAL.has(conduta)
+const CONDITIONED = new Set<string>([CONDUTA.conditioned, CONDUTA.conditionedToric, CONDUTA.conditionedGeneric])
 
 export type CriterionStatus = 'aprovado' | 'condiciona_conduta' | 'pendente' | 'ausente' | 'nao_avaliado'
 
@@ -79,13 +83,19 @@ export interface FlowBTrace {
   range: { presbyond: boolean; customQ: boolean } | null
 }
 
-/** Flow B, Saída 1 (§6): the refractive ranges as [min, max] SE bands, for the screen. */
-export const FLOW_B_RANGES = {
-  presbyond: [[-9, 5.75]] as [number, number][],
-  // −7…−3 and −0,50…−6,00 (cyl ≤ 3,00 D) drawn as one band; the cylinder condition stays in flowBEye
-  customQ: [[-7, -0.5], [0.5, 3.25]] as [number, number][],
+/**
+ * Flow B, Saída 1 (§2, §6) SE ranges: Presbyond −9,00 to +5,75 D incl. emmetropia; Custom-Q +0,50 to +3,25, −3 to −7,
+ * −0,50 to −6,00 with astigmatism up to 3,00 D, or emmetropia (plano).
+ */
+export const FLOW_B = {
+  presbyond: [-9, 5.75] as [number, number],
+  customQ: { hyperopic: [0.5, 3.25] as [number, number], myopic: [-7, -3] as [number, number], astigmatic: [-6, -0.5] as [number, number], astigmaticMaxCyl: 3 },
 }
-export const FLOW_B_LIMITS = { ler: LASER.ler, pta: LASER.pta, kMin: LASER.kMin, kMax: LASER.kMax }
+/** The same ranges as [min, max] SE bands, for the screen: the two myopic Custom-Q bands are drawn as one (the cylinder condition is not drawn). */
+export const FLOW_B_RANGES: Record<'presbyond' | 'customQ', [number, number][]> = {
+  presbyond: [FLOW_B.presbyond],
+  customQ: [[FLOW_B.customQ.myopic[0], FLOW_B.customQ.astigmatic[1]], FLOW_B.customQ.hyperopic],
+}
 
 export interface Step { rule: string; text: string; outcome: 'ok' | 'warn' | 'fail' | 'pending' | 'info' } // warn: item 69 yellow marker
 
@@ -108,32 +118,6 @@ export interface ProtocolDecision {
 
 const PENDING_CRITERION: Criterion = { value: null, status: 'nao_avaliado', text: 'não avaliado', source: null, examDate: null }
 
-const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
-
-function sourcesOf(exam: any): string[] {
-  const src = exam?.source
-  return Array.isArray(src) ? src.filter((s: unknown) => typeof s === 'string') : typeof src === 'string' ? [src] : []
-}
-
-
-/** ISO calendar date from an ISO date/datetime or an unambiguous DD/MM/YYYY-like string; null otherwise. */
-function isoDate(value: unknown, order?: unknown): string | null {
-  const raw = typeof value === 'string' ? value.trim() : ''
-  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[\sT]|$)/)
-  let y = 0, m = 0, d = 0
-  if (iso) [y, m, d] = [+iso[1], +iso[2], +iso[3]]
-  else {
-    const s = raw.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s|$)/)
-    if (!s) return null
-    const [a, b] = [+s[1], +s[2]]
-    y = +s[3]
-    if (order === 'DMY' || (order !== 'MDY' && a > 12)) [d, m] = [a, b]
-    else if (order === 'MDY' || b > 12) [m, d] = [a, b]
-    else if (a === b) [d, m] = [a, b]
-    else return null
-  }
-  return isoDateOrNull(y, m, d)
-}
 
 function addMonths(iso: string, months: number) {
   const [y, m, d] = iso.split('-').map(Number)
@@ -148,31 +132,9 @@ export function outsideExamWindow(examIso: string, referenceIso: string) {
   return examIso < addMonths(referenceIso, -EXAM_WINDOW_MONTHS) || examIso > addMonths(referenceIso, EXAM_WINDOW_MONTHS)
 }
 
-/** Every distinct date this exam's documents carry; [] when none was read. */
-function examDates(analysis: any, exam: any, eyeData: any, ownDateFields: string[]): (string | null)[] {
-  const sources = sourcesOf(exam)
-  const entries = Array.isArray(analysis?.verificacao_identidade) ? analysis.verificacao_identidade : []
-  const dates: (string | null)[] = entries
-    .filter((e: any) => sources.includes(e?.source) && String(e?.timestamp_lido ?? '').trim() !== '')
-    .map((e: any) => isoDate(e.timestamp_lido, e.date_order))
-  for (const f of ownDateFields) {
-    const v = eyeData?.[f] ?? exam?.[f]
-    if (String(v ?? '').trim() !== '') dates.push(isoDate(v))
-  }
-  return dates
-}
-
-/** Pentacam reference for the 4-month window: the most recent Pentacam date (§0.C); null when unknown. */
-function windowReference(analysis: any): string | null {
-  const exam = analysis?.exams?.pentacam_corneal_tomography
-  const dates: (string | null)[] = examDates(analysis, exam, null, [])
-  for (const eye of ['OD', 'OS']) {
-    const at = exam?.eyes?.[eye]?.exam_at
-    if (String(at ?? '').trim() !== '') dates.push(isoDate(at))
-  }
-  if (dates.length === 0 || dates.includes(null)) return null
-  return (dates as string[]).sort().at(-1) ?? null
-}
+/** Every date this exam's documents carry; the eye's own date field wins over the exam's. */
+const examDates = (analysis: any, exam: any, eyeData: any, ownDateFields: string[]) =>
+  datesOf(analysis, exam, ownDateFields.map((f) => eyeData?.[f] ?? exam?.[f]))
 
 /** The Pentacam reference date plus the evaluation day: an exam dated after the evaluation day is impossible. */
 type WindowReference = { pentacam: string | null; today: string }
@@ -198,16 +160,12 @@ const localToday = () => new Date().toLocaleDateString('sv-SE') // YYYY-MM-DD, l
 
 const fmt = (v: number, digits = 2) => v.toLocaleString('pt-BR', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 
-function biometryEye(exam: any, eye: Eye) {
-  return exam?.eyes?.[eye] ?? exam?.eyes?.AO?.[eye] ?? null
-}
-
 /** Flow C astigmatism checkpoint (§7, p.19): biometry only, never the Pentacam. */
 function astigmatismCriterion(analysis: any, eye: Eye, reference: WindowReference): Criterion {
   const exam = analysis?.exams?.iol_calculation
-  const data = biometryEye(exam, eye)
+  const data = examEye(analysis, 'iol_calculation', eye)
   const source = sourcesOf(exam)[0] ?? null
-  const value = num(data?.keratometry?.astigmatism_d)
+  const value = fieldNumber(data, 'iol_calculation', 'astigmatism')
   if (!data || value === null) return { value: null, status: 'ausente', text: 'dado ausente — astigmatismo de biometria não informado', source, examDate: null }
   const window = checkWindow(examDates(analysis, exam, data, ['measurement_date', 'calculated_at']), reference)
   if (!window.ok && window.reason === 'outside') {
@@ -232,9 +190,9 @@ function astigmatismCriterion(analysis: any, eye: Eye, reference: WindowReferenc
 /** Flow C endothelium checkpoint (§7, p.19-20): absent / unread / outside window -> exame pendente. */
 function endotheliumCriterion(analysis: any, eye: Eye, reference: WindowReference): Criterion {
   const exam = analysis?.exams?.specular_microscopy
-  const data = exam?.eyes?.[eye] ?? null
+  const data = examEye(analysis, 'specular_microscopy', eye)
   const source = sourcesOf(exam)[0] ?? null
-  const value = num(data?.cell_density_cells_per_mm2 ?? data?.cell_density_cells_mm2)
+  const value = fieldNumber(data, 'specular_microscopy', 'cell_density')
   if (value === null) {
     return { value: null, status: 'pendente', text: exam && sourcesOf(exam).length > 0 ? 'não avaliado — contagem endotelial não lida' : 'não avaliado — microscopia especular não enviada', source, examDate: null }
   }
@@ -262,7 +220,7 @@ function endotheliumCriterion(analysis: any, eye: Eye, reference: WindowReferenc
   }
 }
 
-const ENDOTELIO_BAIXO = 'Contagem endotelial abaixo de 2.000 células/mm². A indicação de lente intraocular multifocal ou de foco estendido (EDOF) fica condicionada a avaliação criteriosa do endotélio corneano pelo médico especialista. Dois fatores justificam essa cautela: o risco de descompensação endotelial no pós-operatório, e o fato de que lentes multifocais e de foco estendido reduzem a sensibilidade ao contraste por desenho óptico — efeito que pode somar-se a uma eventual perda de transparência da córnea. A decisão de prosseguir com esse perfil de lente é do médico cirurgião.'
+const ENDOTELIO_BAIXO = `Contagem endotelial abaixo de ${ENDOTHELIAL_MIN_CELLS_MM2.toLocaleString('pt-BR')} células/mm². A indicação de lente intraocular multifocal ou de foco estendido (EDOF) fica condicionada a avaliação criteriosa do endotélio corneano pelo médico especialista. Dois fatores justificam essa cautela: o risco de descompensação endotelial no pós-operatório, e o fato de que lentes multifocais e de foco estendido reduzem a sensibilidade ao contraste por desenho óptico — efeito que pode somar-se a uma eventual perda de transparência da córnea. A decisão de prosseguir com esse perfil de lente é do médico cirurgião.`
 
 function flowCEye(analysis: any, eye: Eye, reference: WindowReference): EyeDecision {
   const astigmatism = astigmatismCriterion(analysis, eye, reference)
@@ -310,9 +268,8 @@ function flowCEye(analysis: any, eye: Eye, reference: WindowReference): EyeDecis
  * all three columns are stored, so a future revision only changes this key. The 5 mm Anéis Corneanos value is never used.
  */
 export function coma4mm(p: any) {
-  const column = p?.aberrometry_cornea_4mm?.wfa_cornea
-  const c0 = num(column?.coma0_um)
-  const c90 = num(column?.coma90_um)
+  const c0 = fieldNumber(p, 'pentacam_corneal_tomography', 'coma0_4mm_cornea')
+  const c90 = fieldNumber(p, 'pentacam_corneal_tomography', 'coma90_4mm_cornea')
   return c0 === null || c90 === null ? null : { c0, c90, magnitude: Math.hypot(c0, c90), column: 'WFA Córnea' }
 }
 
@@ -327,7 +284,7 @@ const MAPEAMENTO_RETINA: Obs = { type: 'mapeamento_retina', text: 'Sugere-se map
 /** §7 after the endothelium: Z40 (sugestao_perfil_lio + aberracao_esferica_atipica), PNS (item 45) and the fixed retina-mapping suggestion. */
 function lensRecords(p: any, missing: string[]): Obs[] {
   const out: Obs[] = []
-  const z40 = firstNum(p, [['cataract_preop', 'total_corneal_z40_6mm_um'], ['cataract_pre_op', 'total_corneal_z40_6mm_um']])
+  const z40 = fieldNumber(p, 'pentacam_corneal_tomography', 'z40')
   if (z40 === null) missing.push('aberração esférica corneana (Z40, 6 mm) — dado ausente')
   else {
     const z = `${z40 < 0 ? '−' : ''}${fmt(Math.abs(z40), 3)}`
@@ -337,7 +294,7 @@ function lensRecords(p: any, missing: string[]): Obs[] {
       out.push({ type: 'aberracao_esferica_atipica', text: `Aberração esférica corneana (Z40 = ${z} µm) fora da faixa relatada em córneas não operadas na literatura de referência (+0,017 a +0,708 µm, população geral, 15-85 anos). Considerar investigar possível modificação corneana prévia não referida (cirurgia refrativa a laser, ceratotomia radial, trauma, ou outra alteração iatrogênica), antes de usar esse valor para escolha de perfil de LIO.${negative}` })
     }
   }
-  const pns = firstNum(p, [['anterior_segment', 'pns'], ['cataract_preop', 'pns'], ['cataract_pre_op', 'pns']])
+  const pns = numberAt(p, [['anterior_segment', 'pns'], ['cataract_preop', 'pns'], ['cataract_pre_op', 'pns']])
   if (pns === null) missing.push('PNS não informado')
   else out.push({ type: 'pns_cristalino', text: `Densitometria do cristalino (PNS — Pentacam Nucleus Staging) = ${pns}. Considerar este dado, e os índices do iTrace quando estiver disponível (DLI e aberrometria interna), na avaliação do cristalino, a critério do cirurgião.` })
   out.push(MAPEAMENTO_RETINA)
@@ -347,15 +304,15 @@ function lensRecords(p: any, missing: string[]): Obs[] {
 // ---------------------------------------------------------------- Flows A and B (§5 p.14-17, §6 p.17-19)
 
 type Obs = { type: string; text: string }
-const signed = (v: number) => (v > 0 ? '+' : v < 0 ? '−' : '') + fmt(Math.abs(v))
+export const signed = (v: number) => (v > 0 ? '+' : v < 0 ? '−' : '') + fmt(Math.abs(v))
 const join = (...options: string[]) => options.join(' ou ')
 
 /** Refraction of one eye in negative-cylinder notation (§3); cylinder absent = 0,00 D (§1 note). */
 function refractionOf(analysis: any, eye: Eye, reference: WindowReference) {
   const exam = analysis?.exams?.refractometry
-  const data = exam?.eyes?.[eye] ?? exam?.eyes?.AO?.[eye] ?? null
-  let sph = num(data?.sphere_d ?? data?.refraction?.sphere_d)
-  let cyl = num(data?.cylinder_d ?? data?.refraction?.cylinder_d) ?? 0
+  const data = examEye(analysis, 'refractometry', eye)
+  let sph = fieldNumber(data, 'refractometry', 'sphere')
+  let cyl = fieldNumber(data, 'refractometry', 'cylinder') ?? 0
   const source = sourcesOf(exam)[0] ?? null
   if (sph === null) return { ok: false as const, text: exam && sourcesOf(exam).length > 0 ? 'refração deste olho não lida' : 'refratometria não enviada' }
   const window = checkWindow(examDates(analysis, exam, data, ['exam_datetime']), reference)
@@ -366,18 +323,10 @@ function refractionOf(analysis: any, eye: Eye, reference: WindowReference) {
   return { ok: true as const, sph, cyl, se: sph + cyl / 2, source }
 }
 
-function firstNum(obj: any, paths: string[][]) {
-  for (const path of paths) {
-    const v = num(path.reduce((o, k) => o?.[k], obj))
-    if (v !== null) return v
-  }
-  return null
-}
-const pentacamEye = (analysis: any, eye: Eye) => analysis?.exams?.pentacam_corneal_tomography?.eyes?.[eye] ?? null
-const kmOf = (p: any) => firstNum(p, [['anterior_cornea', 'km_d'], ['keratometry', 'mean_k_d'], ['general', 'km_d']])
-const thinnestOf = (p: any) => firstNum(p, [['pachymetry', 'thinnest_um'], ['pachymetry', 'point_and_finest_um'], ['general', 'thinnest_pachy_um'], ['general', 'pachymetry_thinnest_um']])
-// §2: ACD always from the Pentacam (Cataract Pre-OP, Int.), never the biometer.
-const acdOf = (p: any) => firstNum(p, [['cataract_preop', 'acd_mm'], ['cataract_pre_op', 'acd_mm'], ['anterior_segment', 'internal_anterior_chamber_depth_mm']])
+const pentacamEye = (analysis: any, eye: Eye) => examEye(analysis, 'pentacam_corneal_tomography', eye)
+const kmOf = (p: any) => fieldNumber(p, 'pentacam_corneal_tomography', 'km')
+const thinnestOf = (p: any) => fieldNumber(p, 'pentacam_corneal_tomography', 'thinnest')
+const acdOf = (p: any) => fieldNumber(p, 'pentacam_corneal_tomography', 'acd')
 
 const toCornea = (f: number) => f / (1 - LASER.vertexM * f) // §3, item 59
 const perD = (oz: number) => ((oz * oz) / 3) * LASER.munnerlynK // 17,96 µm/D at 6,5 mm; 15,30 at 6,0 (item 60)
@@ -392,7 +341,7 @@ function tissue(pachy: number, diopters: number, flap: number) {
   return { ...t, lerOk: t.ler >= LASER.ler, ptaOk: t.pta <= LASER.pta }
 }
 const tissueText = (name: string, t: ReturnType<typeof tissue>, k: number) =>
-  `${name}: LER ${fmt(t.ler, 0)} µm ${t.lerOk ? '≥' : '<'} 250 · PTA ${fmt(t.pta, 1)} % ${t.ptaOk ? '≤' : '>'} 40${t.oz === LASER.ozReduced ? ' (zona óptica reduzida a 6,0 mm)' : ''} · K_final ${fmt(k)} D ${inK(k) ? 'dentro de' : 'fora de'} 34–48`
+  `${name}: LER ${fmt(t.ler, 0)} µm ${t.lerOk ? '≥' : '<'} ${LASER.ler} · PTA ${fmt(t.pta, 1)} % ${t.ptaOk ? '≤' : '>'} ${LASER.pta}${t.oz === LASER.ozReduced ? ` (zona óptica reduzida a ${fmt(LASER.ozReduced, 1)} mm)` : ''} · K_final ${fmt(k)} D ${inK(k) ? 'dentro de' : 'fora de'} ${LASER.kMin}–${LASER.kMax}`
 
 const EXAME_PENDENTE = (what: string) => ({ type: 'exame_pendente', text: `Necessidade de repetir ou realizar o exame (${what}) antes de seguir o fluxo.` })
 
@@ -409,8 +358,8 @@ function pendingEye(steps: Step[], rule: string, what: string, missingItem: stri
  * (rule 2.1: "grau ABCD ≥1"). Never changes the conduct. `contralateral`: item 43 eye without diagnosis ("…neste olho", item 45 l).
  */
 function ectasiaObservation(p: any, contralateral = false): Obs | null {
-  const bad = firstNum(p, [['belin_ambrosio', 'd'], ['ectasia_reforcada_belin_ambrosio', 'd']])
-  const art = firstNum(p, [['belin_ambrosio', 'art_max'], ['ectasia_reforcada_belin_ambrosio', 'art_max']])
+  const bad = fieldNumber(p, 'pentacam_corneal_tomography', 'bad_d')
+  const art = fieldNumber(p, 'pentacam_corneal_tomography', 'art_max')
   const staging = String(p?.abcd_keratoconus_staging?.staging ?? '').trim()
   const abcdAltered = [...staging.matchAll(/[ABCD]\s*([0-4])/g)].some((m) => Number(m[1]) >= 1)
   // ponytail: ISV/IVA/IHA/KI/CKI/IHD have no numeric cut in §2 (item 36) — "altered" is the Pentacam's own flag, which is not
@@ -424,7 +373,7 @@ function ectasiaObservation(p: any, contralateral = false): Obs | null {
 /** §0.C qualidade_exame: Pentacam QI other than "OK". Never changes the cascade; decisive Pentacam data become "suspeita — revisar". */
 function qualityOf(p: any): string | null {
   const raw = String(p?.quality ?? p?.general?.quality ?? '').trim()
-  if (raw === '' || /^não informado$/i.test(raw) || raw.toUpperCase().replace(/[^A-Z]/g, '') === 'OK') return null
+  if (raw === '' || raw.toUpperCase().replace(/[^A-Z]/g, '') === 'OK') return null
   return raw
 }
 const qualityObservation = (eye: Eye, qi: string): Obs => ({ type: 'qualidade_exame', text: `A qualidade do exame Pentacam, olho ${eye}, pode estar comprometida (QI “${qi}”). Os valores desse exame foram usados na cascata como lidos; a conferência ou repetição do exame fica a critério do médico.` })
@@ -449,7 +398,7 @@ function phakicStep(analysis: any, eye: Eye, reference: WindowReference, refr: {
   const p = pentacamEye(analysis, eye)
   const acd = acdOf(p)
   const endo = endotheliumCriterion(analysis, eye, reference)
-  const acdText = acd === null ? 'ACD ausente' : `ACD ${fmt(acd)} mm ${acd >= LASER.acdMin ? '≥' : '<'} 3,00`
+  const acdText = acd === null ? 'ACD ausente' : `ACD ${fmt(acd)} mm ${acd >= LASER.acdMin ? '≥' : '<'} ${fmt(LASER.acdMin)}`
   if (acd === null || endo.status === 'pendente') {
     const what = [acd === null ? 'ACD do Pentacam (Cataract Pre-OP)' : null, endo.status === 'pendente' ? `microscopia especular — ${endo.text.replace('não avaliado — ', '')}` : null].filter(Boolean).join('; ')
     return pendingEye(steps, 'Etapa 6 · lente fácica', `${acdText} · ${endo.status === 'pendente' ? 'contagem endotelial pendente' : endo.text}: ${what}`, acd === null ? 'ACD (Pentacam)' : 'contagem endotelial', observations)
@@ -464,7 +413,7 @@ function phakicStep(analysis: any, eye: Eye, reference: WindowReference, refr: {
   const km = kmOf(p), pachy = thinnestOf(p)
   if (km === null || pachy === null) return pendingEye(steps, 'Etapa 6 · resíduo cilíndrico', 'Km/paquimetria do Pentacam ausentes para o cálculo residual', 'Km/paquimetria (Pentacam)', observations)
   const res = residualSupported(pachy, km, refr.cyl)
-  steps.push({ rule: 'Etapa 6 · cilindro ≥ 0,75 D', text: `cilindro ${signed(refr.cyl)} D · ${res.text} → ${res.ok ? 'córnea suporta o resíduo' : 'córnea não suporta o resíduo'}`, outcome: res.ok ? 'ok' : 'fail' })
+  steps.push({ rule: `Etapa 6 · cilindro ≥ ${fmt(LASER.residualCyl)} D`, text: `cilindro ${signed(refr.cyl)} D · ${res.text} → ${res.ok ? 'córnea suporta o resíduo' : 'córnea não suporta o resíduo'}`, outcome: res.ok ? 'ok' : 'fail' })
   return abEye(res.ok ? join(OPTION.bioptics, OPTION.phakicToric) : OPTION.phakicToric, steps, [], observations)
 }
 
@@ -473,7 +422,7 @@ const QVN = (se: number, k: number, acd: number | null, endo: Criterion, verdict
 
 /** discordancia_astigmatismo (Fluxo A, item 47 b): |refractive cylinder| vs anterior corneal astigmatism (Pentacam) > 0,75 D. */
 function discordanceObservation(p: any, cyl: number): Obs | null {
-  const corneal = num(p?.anterior_cornea?.astigmatism_d)
+  const corneal = fieldNumber(p, 'pentacam_corneal_tomography', 'astigmatism')
   if (corneal === null) return null
   const diff = Math.round(Math.abs(Math.abs(cyl) - Math.abs(corneal)) * 100) / 100
   if (diff <= LASER.discordanceD) return null
@@ -481,25 +430,25 @@ function discordanceObservation(p: any, cyl: number): Obs | null {
 }
 
 type Via = { name: string; t: ReturnType<typeof tissue>; k: number }
-const limitName = (k: number) => (k - LASER.kMin < LASER.kMax - k ? 'piso de 34 D' : 'teto de 48 D')
+const limitName = (k: number) => (k - LASER.kMin < LASER.kMax - k ? `piso de ${LASER.kMin} D` : `teto de ${LASER.kMax} D`)
 
 /** Informative observations of an eye whose conduct keeps laser surgery (Etapas 4/5): items 48, 69, 72/74 and 73. */
 function laserObservations(sph: number, se: number, vias: Via[], kWidth: number, narrow: (k: number) => boolean): Obs[] {
   const obs: Obs[] = []
   // item 48: only on the standard 6,5 mm zone (the reduced-zone rescue already applied the suggestion); PTA text before LER
   const margin = vias.filter(({ t }) => t.oz === LASER.oz).flatMap(({ name, t }) => [
-    t.pta >= LASER.ptaMarginFrom ? `${name}: Percentual de Tecido Alterado (PTA) = ${fmt(t.pta, 1)} %. O corte de segurança da literatura é 40%, e o mesmo estudo observa que o risco de ectasia já sobe rapidamente a partir de 35%. Reduzir a zona óptica de 6,5 mm para 6,0 mm diminui o tecido ablacionado e afasta o olho dessa faixa de risco, a critério do cirurgião — a indicação permanece válida sem essa redução.` : null,
-    t.ler <= LASER.lerMarginTo ? `${name}: Leito Estromal Residual (LER) = ${fmt(t.ler, 0)} µm. O mínimo da literatura é 250 µm, e a própria fonte reconhece que nenhum valor absoluto garante ausência de ectasia. Reduzir a zona óptica de 6,5 mm para 6,0 mm preserva mais leito residual, a critério do cirurgião — a indicação permanece válida sem essa redução.` : null,
+    t.pta >= LASER.ptaMarginFrom ? `${name}: Percentual de Tecido Alterado (PTA) = ${fmt(t.pta, 1)} %. O corte de segurança da literatura é ${LASER.pta}%, e o mesmo estudo observa que o risco de ectasia já sobe rapidamente a partir de ${LASER.ptaMarginFrom}%. Reduzir a zona óptica de ${fmt(LASER.oz, 1)} mm para ${fmt(LASER.ozReduced, 1)} mm diminui o tecido ablacionado e afasta o olho dessa faixa de risco, a critério do cirurgião — a indicação permanece válida sem essa redução.` : null,
+    t.ler <= LASER.lerMarginTo ? `${name}: Leito Estromal Residual (LER) = ${fmt(t.ler, 0)} µm. O mínimo da literatura é ${LASER.ler} µm, e a própria fonte reconhece que nenhum valor absoluto garante ausência de ectasia. Reduzir a zona óptica de ${fmt(LASER.oz, 1)} mm para ${fmt(LASER.ozReduced, 1)} mm preserva mais leito residual, a critério do cirurgião — a indicação permanece válida sem essa redução.` : null,
   ]).filter((s) => s !== null)
   if (margin.length) obs.push({ type: 'margem_seguranca_pta_ler', text: margin.join(' ') })
   // item 69: yellow marker — estimate outside 34–48 D while the other technique is inside, or inside by less than 0,064 × |SE|
   const tight = vias.filter(({ k }) => narrow(k)).map(({ name, k }) => inK(k)
     ? `${name} ${fmt(k)} D, dentro da faixa a ${fmt(Math.min(k - LASER.kMin, LASER.kMax - k))} D do ${limitName(k)}`
-    : `${name} ${fmt(k)} D, ${k < LASER.kMin ? `abaixo do piso de 34 D por ${fmt(LASER.kMin - k)}` : `acima do teto de 48 D por ${fmt(k - LASER.kMax)}`} D`)
-  if (tight.length) obs.push({ type: 'k_final_margem_estreita', text: `K_final estimado com margem estreita — ${tight.join('; ')}. A diferença entre as estimativas do LASIK e da PRK neste olho é de 0,064 × |SE| = ${fmt(kWidth)} D; uma margem menor que essa diferença fica abaixo da precisão com que a estimativa distingue uma técnica da outra. Basta uma das duas estimativas dentro de 34 a 48 D para o olho ser operável por laser, e a técnica sinalizada permanece na conduta, a critério do cirurgião.` })
+    : `${name} ${fmt(k)} D, ${k < LASER.kMin ? `abaixo do ${limitName(k)} por ${fmt(LASER.kMin - k)}` : `acima do ${limitName(k)} por ${fmt(k - LASER.kMax)}`} D`)
+  if (tight.length) obs.push({ type: 'k_final_margem_estreita', text: `K_final estimado com margem estreita — ${tight.join('; ')}. A diferença entre as estimativas do LASIK e da PRK neste olho é de ${fmt(LASER.dkLasik - LASER.dkPrk, 3)} × |SE| = ${fmt(kWidth)} D; uma margem menor que essa diferença fica abaixo da precisão com que a estimativa distingue uma técnica da outra. Basta uma das duas estimativas dentro de ${LASER.kMin} a ${LASER.kMax} D para o olho ser operável por laser, e a técnica sinalizada permanece na conduta, a critério do cirurgião.` })
   // items 72/74: surface ablation only, triggered by the estimated depth (never by diopters)
   const prk = vias.find(({ name }) => name === OPTION.prk)
-  if (prk && prk.t.abl >= LASER.mitomycinUm) obs.push({ type: 'mitomicina_prk', text: `Ablação de superfície com profundidade estimada de ${fmt(prk.t.abl, 0)} µm. A literatura de prevenção de haze adota profundidades de ablação acima de 50 a 75 µm como pontos de corte usuais para a aplicação profilática de mitomicina C, sem que exista limiar firme — não há profundidade acima da qual o risco de haze seja eliminado. Este serviço adota o valor superior dessa faixa, 75 µm, por decisão do médico responsável. O regime descrito na literatura como preferido é mitomicina 0,02 % aplicada sobre o estroma ablado central por 12 s a 1 min, seguida de irrigação com solução salina balanceada. A aplicação, a concentração e o tempo são decisão do cirurgião.` })
+  if (prk && prk.t.abl >= LASER.mitomycinUm) obs.push({ type: 'mitomicina_prk', text: `Ablação de superfície com profundidade estimada de ${fmt(prk.t.abl, 0)} µm. A literatura de prevenção de haze adota profundidades de ablação acima de 50 a ${LASER.mitomycinUm} µm como pontos de corte usuais para a aplicação profilática de mitomicina C, sem que exista limiar firme — não há profundidade acima da qual o risco de haze seja eliminado. Este serviço adota o valor superior dessa faixa, ${LASER.mitomycinUm} µm, por decisão do médico responsável. O regime descrito na literatura como preferido é mitomicina 0,02 % aplicada sobre o estroma ablado central por 12 s a 1 min, seguida de irrigação com solução salina balanceada. A aplicação, a concentração e o tempo são decisão do cirurgião.` })
   // item 73 (redação do item 75): myopic SE above 6,00 D in an eye whose conduct includes laser
   if (se < -LASER.platformSE) {
     const list = PLATFORM_LABELS.map(({ device, technique, within }) => `${technique} no ${device}: ${within === null ? 'não consta entre os usos declarados' : within(sph, se) ? 'dentro da faixa declarada' : 'fora da faixa declarada'}`).join('; ')
@@ -518,14 +467,14 @@ function flowAEye(analysis: any, eye: Eye, reference: WindowReference): EyeDecis
   const { sph, cyl, se } = refr
   const seText = `SE ${signed(se)} D (esfera ${signed(sph)}, cilindro ${signed(cyl)}; ${refr.source ?? 'refratometria'})`
   if (se > LASER.hyperopiaReferralSE) {
-    steps.push({ rule: 'Etapa 1 · hipermetropia > +6,00 D', text: `${seText} → fora da indicação automática`, outcome: 'fail' })
-    return abEye(CONDUTA.ambulatory, steps, [], [...observations, { type: 'hipermetropia_alta', text: `Hipermetropia acima de 6,00 D (SE ${signed(se)} D): fora da faixa de indicação automática deste protocolo. Encaminhamento ao ambulatório do cirurgião para avaliação.` }])
+    steps.push({ rule: `Etapa 1 · hipermetropia > ${signed(LASER.hyperopiaReferralSE)} D`, text: `${seText} → fora da indicação automática`, outcome: 'fail' })
+    return abEye(CONDUTA.ambulatory, steps, [], [...observations, { type: 'hipermetropia_alta', text: `Hipermetropia acima de ${fmt(LASER.hyperopiaReferralSE)} D (SE ${signed(se)} D): fora da faixa de indicação automática deste protocolo. Encaminhamento ao ambulatório do cirurgião para avaliação.` }])
   }
   if (Math.abs(se) >= LASER.phakicSE) {
-    steps.push({ rule: 'Etapa 1 · faixa dióptrica', text: `${seText} → ≥ 12 D: candidato preferencial a lente fácica`, outcome: 'info' })
+    steps.push({ rule: 'Etapa 1 · faixa dióptrica', text: `${seText} → ≥ ${LASER.phakicSE} D: candidato preferencial a lente fácica`, outcome: 'info' })
     return phakicStep(analysis, eye, reference, refr, steps, observations)
   }
-  steps.push({ rule: 'Etapa 1 · faixa dióptrica', text: `${seText} → < 12 D: LASIK e PRK avaliados`, outcome: 'info' })
+  steps.push({ rule: 'Etapa 1 · faixa dióptrica', text: `${seText} → < ${LASER.phakicSE} D: LASIK e PRK avaliados`, outcome: 'info' })
   const discordance = discordanceObservation(p, cyl)
   if (discordance) observations.push(discordance)
   const km = kmOf(p), pachy = thinnestOf(p)
@@ -541,8 +490,8 @@ function flowAEye(analysis: any, eye: Eye, reference: WindowReference): EyeDecis
   const prkAlive = prk.lerOk && prk.ptaOk && eyeK
   const kWidth = (LASER.dkLasik - LASER.dkPrk) * Math.abs(se) // item 69: 0,064 × |SE clínico|, derived from the two factors
   const narrow = (k: number) => !inK(k) || Math.min(k - LASER.kMin, LASER.kMax - k) < kWidth
-  steps.push({ rule: 'Etapa 4 · LASIK (flap 90 µm, ΔK 0,839)', text: `Km ${fmt(km)} D, paquimetria ${pachy} µm, ablação sobre ${fmt(diopters)} D (plano corneano) · ${tissueText('LASIK', lasik, kL)}${!inK(kL) && eyeK ? ' — K_final fora, mas a PRK está dentro: técnica mantida (item 69)' : ''} → ${lasikAlive ? 'indicado' : 'contraindicado'}`, outcome: lasikAlive ? (narrow(kL) ? 'warn' : 'ok') : 'fail' })
-  steps.push({ rule: 'Etapa 5 · PRK (flap 0, ΔK 0,775)', text: `${tissueText('PRK', prk, kP)}${!inK(kP) && eyeK ? ' — K_final fora, mas o LASIK está dentro: técnica mantida (item 69)' : ''} → ${prkAlive ? 'indicado' : 'contraindicado'}`, outcome: prkAlive ? (narrow(kP) ? 'warn' : 'ok') : 'fail' })
+  steps.push({ rule: `Etapa 4 · LASIK (flap ${LASER.flapUm} µm, ΔK ${fmt(LASER.dkLasik, 3)})`, text: `Km ${fmt(km)} D, paquimetria ${pachy} µm, ablação sobre ${fmt(diopters)} D (plano corneano) · ${tissueText('LASIK', lasik, kL)}${!inK(kL) && eyeK ? ' — K_final fora, mas a PRK está dentro: técnica mantida (item 69)' : ''} → ${lasikAlive ? 'indicado' : 'contraindicado'}`, outcome: lasikAlive ? (narrow(kL) ? 'warn' : 'ok') : 'fail' })
+  steps.push({ rule: `Etapa 5 · PRK (flap 0, ΔK ${fmt(LASER.dkPrk, 3)})`, text: `${tissueText('PRK', prk, kP)}${!inK(kP) && eyeK ? ' — K_final fora, mas o LASIK está dentro: técnica mantida (item 69)' : ''} → ${prkAlive ? 'indicado' : 'contraindicado'}`, outcome: prkAlive ? (narrow(kP) ? 'warn' : 'ok') : 'fail' })
   if (!lasikAlive && !prkAlive) return phakicStep(analysis, eye, reference, refr, steps, observations)
   const vias = [lasikAlive ? { name: OPTION.lasik, t: lasik, k: kL } : null, prkAlive ? { name: OPTION.prk, t: prk, k: kP } : null].filter((v) => v !== null)
   observations.push(...laserObservations(sph, se, vias, kWidth, narrow))
@@ -555,16 +504,16 @@ function flowAEye(analysis: any, eye: Eye, reference: WindowReference): EyeDecis
   const endo = endotheliumCriterion(analysis, eye, reference)
   const met = acd !== null && acd >= LASER.acdMin && endo.status === 'aprovado'
   const unknown = !met && (acd === null || endo.status === 'pendente') && !(acd !== null && acd < LASER.acdMin) && endo.status !== 'condiciona_conduta'
-  const trigger = `${se <= -LASER.nightSE ? `SE ${signed(se)} D (≥ 8 D)` : ''}${se <= -LASER.nightSE && lowestK < LASER.nightK ? ' e ' : ''}${lowestK < LASER.nightK ? `K_final ${fmt(lowestK)} D < 35` : ''}`
+  const trigger = `${se <= -LASER.nightSE ? `SE ${signed(se)} D (≥ ${LASER.nightSE} D)` : ''}${se <= -LASER.nightSE && lowestK < LASER.nightK ? ' e ' : ''}${lowestK < LASER.nightK ? `K_final ${fmt(lowestK)} D < ${LASER.nightK}` : ''}`
   if (!met) {
     steps.push({ rule: 'Etapa 5A · qualidade visual noturna', text: `${trigger} → alerta; lente fácica ${unknown ? 'não avaliável (dado ausente)' : 'não atende aos critérios'} — conduta do laser mantida`, outcome: 'info' })
     return abEye(join(...laser), steps, [], [...observations, { type: 'qualidade_visual_noturna', text: QVN(se, lowestK, acd, endo, unknown ? 'não avaliáveis por dado ausente' : 'não atendidos') }])
   }
   const qvn = { type: 'qualidade_visual_noturna', text: QVN(se, lowestK, acd, endo, 'atendidos: a lente fácica passa a constar da conduta como alternativa') }
-  steps.push({ rule: 'Etapa 5A · qualidade visual noturna', text: `${trigger} → alerta; ACD ${fmt(acd)} mm ≥ 3,00 e endotélio ${endo.text} → lente fácica como alternativa`, outcome: 'ok' })
+  steps.push({ rule: 'Etapa 5A · qualidade visual noturna', text: `${trigger} → alerta; ACD ${fmt(acd)} mm ≥ ${fmt(LASER.acdMin)} e endotélio ${endo.text} → lente fácica como alternativa`, outcome: 'ok' })
   if (Math.abs(cyl) < LASER.residualCyl) return abEye(join(...laser, OPTION.phakic), steps, [], [...observations, qvn])
   const res = residualSupported(pachy, km, cyl)
-  steps.push({ rule: 'Etapa 5A · cilindro ≥ 0,75 D (item 58)', text: `cilindro ${signed(cyl)} D · ${res.text} → ${res.ok ? 'córnea suporta o resíduo' : 'córnea não suporta o resíduo'}`, outcome: res.ok ? 'ok' : 'fail' })
+  steps.push({ rule: `Etapa 5A · cilindro ≥ ${fmt(LASER.residualCyl)} D (item 58)`, text: `cilindro ${signed(cyl)} D · ${res.text} → ${res.ok ? 'córnea suporta o resíduo' : 'córnea não suporta o resíduo'}`, outcome: res.ok ? 'ok' : 'fail' })
   return abEye(res.ok ? join(...laser, OPTION.bioptics, OPTION.phakicToric) : join(...laser, OPTION.phakicToric), steps, [], [...observations, qvn])
 }
 
@@ -592,15 +541,15 @@ function flowBEye(analysis: any, eye: Eye, reference: WindowReference): EyeDecis
   const k = kFinal(km, se, LASER.dkLasik)
   const apt = t.lerOk && t.ptaOk && inK(k)
   trace.cornea = { km, pachy, diopters, ler: t.ler, pta: t.pta, oz: t.oz, k, lerOk: t.lerOk, ptaOk: t.ptaOk, kOk: inK(k), apt }
-  steps.push({ rule: 'Fluxo B · córnea apta? (critérios da Etapa 4)', text: `SE ${signed(se)} D (esfera ${signed(sph)}, cilindro ${signed(cyl)}) · Km ${fmt(km)} D, paquimetria ${pachy} µm, ablação sobre ${fmt(diopters)} D (inclui +2,00 D do alvo de perto) · ${tissueText('perfil presbiópico', t, k)} → ${apt ? 'apta' : 'não apta'}`, outcome: apt ? 'ok' : 'fail' })
+  steps.push({ rule: 'Fluxo B · córnea apta? (critérios da Etapa 4)', text: `SE ${signed(se)} D (esfera ${signed(sph)}, cilindro ${signed(cyl)}) · Km ${fmt(km)} D, paquimetria ${pachy} µm, ablação sobre ${fmt(diopters)} D (inclui ${signed(LASER.presbyAddD)} D do alvo de perto) · ${tissueText('perfil presbiópico', t, k)} → ${apt ? 'apta' : 'não apta'}`, outcome: apt ? 'ok' : 'fail' })
   if (!apt) return traced(abEye(CONDUTA.ambulatory, steps, [], [...observations, { type: 'encaminhamento_ambulatorio_presbiopia', text: ENCAMINHAMENTO_PRESBIOPIA }]))
-  // Saída 1 ranges (§2, §6): Presbyond −9,00 to +5,75 D incl. emmetropia; Custom-Q +0,50 to +3,25, −3 to −7,
-  // −0,50 to −6,00 with astigmatism up to 3,00 D, or emmetropia (plano).
-  const presbyond = se >= -9 && se <= 5.75
-  const customQ = (se >= 0.5 && se <= 3.25) || (se <= -3 && se >= -7) || (se <= -0.5 && se >= -6 && Math.abs(cyl) <= 3) || (sph === 0 && cyl === 0)
+  const within = ([min, max]: [number, number]) => se >= min && se <= max
+  const { hyperopic, myopic, astigmatic, astigmaticMaxCyl } = FLOW_B.customQ
+  const presbyond = within(FLOW_B.presbyond)
+  const customQ = within(hyperopic) || within(myopic) || (within(astigmatic) && Math.abs(cyl) <= astigmaticMaxCyl) || (sph === 0 && cyl === 0)
   const options = [presbyond ? OPTION.presbyond : null, customQ ? OPTION.customQ : null].filter(Boolean) as string[]
   trace.range = { presbyond, customQ }
-  steps.push({ rule: 'Fluxo B · Saída 1 (faixa refracional)', text: `SE ${signed(se)} D → Presbyond ${presbyond ? 'dentro' : 'fora'} de −9,00 a +5,75 D · Custom-Q/PresbyLASIK ${customQ ? 'dentro' : 'fora'} das faixas documentadas`, outcome: options.length ? 'ok' : 'fail' })
+  steps.push({ rule: 'Fluxo B · Saída 1 (faixa refracional)', text: `SE ${signed(se)} D → Presbyond ${presbyond ? 'dentro' : 'fora'} de ${signed(FLOW_B.presbyond[0])} a ${signed(FLOW_B.presbyond[1])} D · Custom-Q/PresbyLASIK ${customQ ? 'dentro' : 'fora'} das faixas documentadas`, outcome: options.length ? 'ok' : 'fail' })
   return traced(abEye(options.length ? join(...options) : CONDUTA.presbyOutOfRange, steps, [], observations))
 }
 
@@ -621,7 +570,7 @@ export function evaluateProtocol(analysis: unknown, today: string = localToday()
   const result = (state: DecisionState, eyes: Record<Eye, EyeDecision>): ProtocolDecision => {
     for (const eye of ['OD', 'OS'] as const) {
       const e = eyes[eye]
-      e.certainty = e.conduta === null ? null : e.conduta === CONDUTA.pending ? 'pendente' : e.conduta.includes('a considerar após') ? 'condicional' : 'definitiva'
+      e.certainty = e.conduta === null ? null : e.conduta === CONDUTA.pending ? 'pendente' : CONDITIONED.has(e.conduta) ? 'condicional' : 'definitiva'
       // §0.C qualidade do exame, any flow: the cascade runs on the values as read; the decisive Pentacam data are flagged
       const qi = state === 'out_of_scope' ? null : qualityOf(pentacamEye(a, eye))
       if (qi) {
@@ -634,7 +583,7 @@ export function evaluateProtocol(analysis: unknown, today: string = localToday()
 
   if (flow === 'out_of_scope') return result('out_of_scope', both(() => blankEye(CONDUTA.outOfScope, 'yellow')))
   if (tkc.status === 'classified') {
-    const tkcText = (eye: Eye) => String(a?.exams?.pentacam_corneal_tomography?.eyes?.[eye]?.topometric_indices_8mm?.tkc ?? '').trim()
+    const tkcText = (eye: Eye) => String(fieldValue(pentacamEye(a, eye), 'pentacam_corneal_tomography', 'tkc') ?? '').trim()
     const affected = (['OD', 'OS'] as const).filter((eye) => tkc.eyes[eye] === 'classified')
     const staging = affected.map((eye) => `${tkcText(eye)} no olho ${eye}`).join('; ')
     const obs = [{ type: 'encaminhamento_ceratocone', text: `Encaminhamento a especialista em córnea — avaliação para implante de anel intraestromal, com ou sem combinação com outra técnica cirúrgica. TKC: ${staging}.` }]
@@ -651,7 +600,8 @@ export function evaluateProtocol(analysis: unknown, today: string = localToday()
   // Rule 2.1 is sovereign in any flow, so it fires even when the age (and so the flow) is unknown.
   if (flow === null) return result('no_flow', both(() => blankEye(null, 'yellow')))
   if (tkc.status === 'unknown') return result('screening_incomplete', both(() => blankEye(null, 'yellow')))
-  const reference: WindowReference = { pentacam: windowReference(a), today }
+  // §0.C: the window's reference is the most recent Pentacam date
+  const reference: WindowReference = { pentacam: pentacamDates(a).at(-1) ?? null, today }
   const evalEye = flow === 'A' ? flowAEye : flow === 'B' ? flowBEye : flowCEye
   return result('evaluated', { OD: evalEye(a, 'OD', reference), OS: evalEye(a, 'OS', reference) })
 }

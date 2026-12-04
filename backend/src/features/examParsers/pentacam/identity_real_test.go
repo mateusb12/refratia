@@ -6,19 +6,17 @@ import (
 	"path/filepath"
 	"regexp"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // shape masks the digits: patient dates must never reach test logs.
 func shape(s string) string { return regexp.MustCompile(`\d`).ReplaceAllString(s, "#") }
 
-// Real documents live in the gitignored frontend/data folder; absent -> skip.
 // A date is read in full or not at all (never with a lost digit); the exam
 // date may be absent on a screen that prints a single date.
 func TestIdentityRealDocumentsReadFullDates(t *testing.T) {
-	files, _ := filepath.Glob("../../../../../frontend/data/*/PENTACAM*.pdf")
-	if len(files) == 0 {
-		t.Skip("no real Pentacam documents available")
-	}
+	files := testcorpus.Glob(t, "*/PENTACAM*.pdf")
 	full := regexp.MustCompile(`^\d{1,2}/\d{1,2}/\d{4}$`)
 	for _, f := range files {
 		data, err := os.ReadFile(f)

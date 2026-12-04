@@ -8,16 +8,14 @@ import (
 )
 
 // Every uploaded file must produce exactly one file_result, whatever the
-// declared type (contract key or legacy label), including unknown and
-// out-of-protocol ones.
+// declared type, including out-of-protocol ones (an undeclared type never
+// gets here: readAnalyzeRequest answers 422).
 func TestExtractPatientLocalEmitsOneFileResultPerFile(t *testing.T) {
 	cases := []struct {
 		name, examType, contentType, wantStatus, wantType string
 	}{
 		{"contract key, undecodable image", "fundus_retinography", "image/jpeg", "failed", "fundus_retinography"},
-		{"legacy label is normalised", "RETINA", "image/jpeg", "failed", "fundus_retinography"},
 		{"eyesuite as contract key is dispatched", "iol_calculation", "application/pdf", "failed", "iol_calculation"},
-		{"unknown type", "", "image/jpeg", "failed", ""},
 		{"out of protocol type", "anterior_segment_photo", "image/jpeg", "identified", "anterior_segment_photo"},
 		{"pentacam needs pdf", "pentacam_corneal_tomography", "image/jpeg", "failed", "pentacam_corneal_tomography"},
 	}
@@ -25,7 +23,7 @@ func TestExtractPatientLocalEmitsOneFileResultPerFile(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			var results []map[string]any
 			executionContext := progress.WithReporter(context.Background(), func(event progress.Event) {
-				if event.Type == "file_result" {
+				if event.Type == progress.EventFileResult {
 					results = append(results, event.Payload.(map[string]any))
 				}
 			})
@@ -35,7 +33,7 @@ func TestExtractPatientLocalEmitsOneFileResultPerFile(t *testing.T) {
 			file.Metadata.ExamType = testCase.examType
 			file.Metadata.Eye = "OD"
 			file.Metadata.SHA256 = "00"
-			extractPatientLocal(executionContext, []UploadedFile{file})
+			extractPatientLocal(executionContext, []UploadedFile{file}, nil)
 			if len(results) != 1 {
 				t.Fatalf("got %d file_result events, want 1", len(results))
 			}

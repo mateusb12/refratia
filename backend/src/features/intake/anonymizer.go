@@ -6,28 +6,24 @@ package intake
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/draw"
 	"image/jpeg"
 	"io"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-
+	"refratia/backend/src/shared/caselayout"
 	"refratia/backend/src/shared/fileStorage"
 	"refratia/backend/src/shared/ocr"
 	pdfutil "refratia/backend/src/shared/pdf"
 	progress "refratia/backend/src/shared/progress"
+	"refratia/backend/src/shared/upload"
 )
 
 type anonymizerWord struct {
@@ -45,7 +41,7 @@ type anonymizationManifestFile struct {
 }
 
 func anonymizationManifestKey(token string) string {
-	return fmt.Sprintf("%sanonymized/%s/manifest.json", fileStorage.DraftsPrefix, token)
+	return caselayout.AnonymizedKey(token, "manifest.json")
 }
 
 var anonymizerLabel = regexp.MustCompile(`(?i)^(nome|name|paciente|patient|surname|sobrenome|id|cpf|rg|prontuario|matricula|nasc|nascimento|dob|birth|telefone|phone)[:;]*$`)
@@ -64,35 +60,29 @@ func looksLikeDate(text string) bool {
 	}
 	return false
 }
+
 var anonymizerCPF = regexp.MustCompile(`^\d{3}[. ]?\d{3}[. ]?\d{3}[- ]?\d{2}$`)
 
-func anonymizeClaudeFiles(ctx context.Context, client fileStorage.Repository, files []UploadedFile, runID string) ([]UploadedFile, error) {
+func anonymizeClaudeFiles(ctx context.Context, client *fileStorage.Repository, files []UploadedFile, runID string) ([]UploadedFile, error) {
 	result := make([]UploadedFile, len(files))
 	for index, file := range files {
 		fileCtx := progress.WithFilename(ctx, file.Metadata.Filename)
 		fileCtx = progress.TrackFileProgress(progress.WithRange(fileCtx, index*100/len(files), (index+1)*100/len(files)))
-		anonymized, err := anonymizeClaudeFile(fileCtx, file)
+		pdfData, err := anonymizeClaudeFile(fileCtx, file)
 		if err != nil {
-			anonymizerFileResult(fileCtx, "failed", err.Error())
+			anonymizerFileResult(fileCtx, progress.FileFailed, err.Error())
 			return nil, fmt.Errorf("anonimização bloqueada para %s: %w", file.Metadata.Filename, err)
 		}
-		anonymizerFileResult(fileCtx, "extracted", "Anonimizado")
-		key := fmt.Sprintf("%sanonymized/%s/%d-%s.pdf", fileStorage.DraftsPrefix, runID, index+1, shortSHA(anonymized.Data))
-		if _, err := client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket: aws.String(storageBucket()), Key: aws.String(key), Body: bytes.NewReader(anonymized.Data),
-			ContentType: aws.String("application/pdf"),
-		}); err != nil {
+		anonymizerFileResult(fileCtx, progress.FileExtracted, "Anonimizado")
+		key := caselayout.AnonymizedKey(runID, fmt.Sprintf("%d-%s.pdf", index+1, upload.SHA256Hex(pdfData)[:16]))
+		if err := client.Put(ctx, key, pdfData, "application/pdf"); err != nil {
 			return nil, fmt.Errorf("não foi possível guardar o documento anonimizado: %w", err)
 		}
-		// The analysis remains joined to the original intake object. The bytes
-		// sent to Claude are anonymous, but source_files must still validate
-		// against the original upload persisted later in the draft.
-		anonymized.Metadata.SHA256 = file.Metadata.SHA256
-		anonymized.Metadata.Size = file.Metadata.Size
-		anonymized.Metadata.ContentType = file.Metadata.ContentType
-		anonymized.Metadata.OriginalFilename = file.Metadata.OriginalFilename
-		anonymized.Metadata.Filename = file.Metadata.Filename
-		anonymized.Metadata.Key = key
+		// The copy keeps the original's filename and SHA-256 (the manifest and
+		// the review join it to the upload); type and size are the PDF's.
+		anonymized := file
+		anonymized.Data, anonymized.Anonymized = pdfData, true
+		anonymized.Metadata.ContentType, anonymized.Metadata.Size, anonymized.Metadata.Key = "application/pdf", int64(len(pdfData)), key
 		result[index] = anonymized
 	}
 	return result, nil
@@ -100,10 +90,10 @@ func anonymizeClaudeFiles(ctx context.Context, client fileStorage.Repository, fi
 
 func anonymizerFileResult(ctx context.Context, status, message string) {
 	filename := progress.Filename(ctx)
-	progress.Emit(ctx, progress.Event{Type: "file_result", Filename: filename, Payload: map[string]any{"filename": filename, "status": status, "message": message}})
+	emitFileResult(ctx, fileResult{Filename: filename, Status: status, Message: message})
 }
 
-func saveAnonymizationManifest(ctx context.Context, client fileStorage.Repository, token string, files []UploadedFile) error {
+func saveAnonymizationManifest(ctx context.Context, client *fileStorage.Repository, token string, files []UploadedFile) error {
 	manifest := anonymizationManifest{Files: make([]anonymizationManifestFile, len(files))}
 	for index, file := range files {
 		manifest.Files[index] = anonymizationManifestFile{OriginalSHA: file.Metadata.SHA256, Key: file.Metadata.Key}
@@ -112,18 +102,14 @@ func saveAnonymizationManifest(ctx context.Context, client fileStorage.Repositor
 	if err != nil {
 		return err
 	}
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(storageBucket()), Key: aws.String(anonymizationManifestKey(token)),
-		Body: bytes.NewReader(body), ContentType: aws.String("application/json"),
-	})
-	return err
+	return client.Put(ctx, anonymizationManifestKey(token), body, "application/json")
 }
 
-func loadAnonymizedClaudeFiles(ctx context.Context, client fileStorage.Repository, token string, originals []UploadedFile) ([]UploadedFile, error) {
-	if !strings.HasPrefix(token, "anon-") || len(token) != len("anon-")+8 {
+func loadAnonymizedClaudeFiles(ctx context.Context, client *fileStorage.Repository, token string, originals []UploadedFile) ([]UploadedFile, error) {
+	if !caselayout.ValidAnonymizationToken(token) {
 		return nil, fmt.Errorf("token de anonimização inválido")
 	}
-	object, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(storageBucket()), Key: aws.String(anonymizationManifestKey(token))})
+	object, err := client.Get(ctx, anonymizationManifestKey(token))
 	if err != nil {
 		return nil, fmt.Errorf("anonimização não encontrada")
 	}
@@ -142,7 +128,7 @@ func loadAnonymizedClaudeFiles(ctx context.Context, client fileStorage.Repositor
 		if entry.OriginalSHA != original.Metadata.SHA256 || entry.Key == "" {
 			return nil, fmt.Errorf("os arquivos enviados não correspondem à conferência de anonimização")
 		}
-		anonymous, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(storageBucket()), Key: aws.String(entry.Key)})
+		anonymous, err := client.Get(ctx, entry.Key)
 		if err != nil {
 			return nil, fmt.Errorf("documento anonimizado indisponível")
 		}
@@ -159,18 +145,12 @@ func loadAnonymizedClaudeFiles(ctx context.Context, client fileStorage.Repositor
 	return result, nil
 }
 
-func storageBucket() string {
-	if value := strings.TrimSpace(os.Getenv("BUCKET_NAME")); value != "" {
-		return value
-	}
-	return "refratia"
-}
-
-func anonymizeClaudeFile(ctx context.Context, file UploadedFile) (UploadedFile, error) {
+// anonymizeClaudeFile returns file as a PDF with every identifier blacked out.
+func anonymizeClaudeFile(ctx context.Context, file UploadedFile) ([]byte, error) {
 	progress.Report(ctx, 1, "anonymization", "Renderizando páginas")
 	pages, err := anonymizerPages(ctx, file.Data, file.Metadata.ContentType)
 	if err != nil {
-		return UploadedFile{}, err
+		return nil, err
 	}
 	tokens := filenameTokens(file.Metadata.Filename)
 	redacted := make([][]byte, len(pages))
@@ -178,11 +158,11 @@ func anonymizeClaudeFile(ctx context.Context, file UploadedFile) (UploadedFile, 
 		progress.Report(ctx, 5+index*95/len(pages), "anonymization", fmt.Sprintf("Anonimizando página %d de %d", index+1, len(pages)))
 		words, err := anonymizerOCR(ctx, page)
 		if err != nil {
-			return UploadedFile{}, err
+			return nil, err
 		}
 		boxes := anonymizerBoxes(words, tokens)
 		if len(boxes) == 0 {
-			return UploadedFile{}, fmt.Errorf("nenhum identificador foi localizado com segurança")
+			return nil, fmt.Errorf("nenhum identificador foi localizado com segurança")
 		}
 		// Re-OCR the redacted page; whatever still reads as an identifier is
 		// blacked out too (re-OCR sees words the first pass merged or missed).
@@ -191,34 +171,22 @@ func anonymizeClaudeFile(ctx context.Context, file UploadedFile) (UploadedFile, 
 		for round := 0; ; round++ {
 			current, err = redactPage(current, boxes)
 			if err != nil {
-				return UploadedFile{}, err
+				return nil, err
 			}
 			left, err := anonymizerOCR(ctx, current)
 			if err != nil {
-				return UploadedFile{}, err
+				return nil, err
 			}
 			if boxes = leakBoxes(left, tokens); len(boxes) == 0 {
 				break
 			}
 			if round == 2 {
-				return UploadedFile{}, fmt.Errorf("identificador ainda visível após a verificação (página %d)", index+1)
+				return nil, fmt.Errorf("identificador ainda visível após a verificação (página %d)", index+1)
 			}
 		}
 		redacted[index] = current
 	}
-	pdfData, err := imagesToPDF(redacted)
-	if err != nil {
-		return UploadedFile{}, err
-	}
-	digest := sha256.Sum256(pdfData)
-	file.Data = pdfData
-	file.Metadata.SHA256 = hex.EncodeToString(digest[:])
-	file.Metadata.Size = int64(len(pdfData))
-	file.Metadata.ContentType = "application/pdf"
-	file.Metadata.CanonicalFilename = ""
-	file.Metadata.Key = ""
-	file.Anonymized = true
-	return file, nil
+	return imagesToPDF(redacted)
 }
 
 func anonymizerPages(ctx context.Context, data []byte, contentType string) ([][]byte, error) {
@@ -227,7 +195,7 @@ func anonymizerPages(ctx context.Context, data []byte, contentType string) ([][]
 		if err != nil {
 			return nil, err
 		}
-		return pdfutil.RenderAllPagesAtDPI(ctx, data, count, 300)
+		return pdfutil.RenderPagesAtDPI(ctx, data, count, 300)
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
@@ -355,6 +323,7 @@ func imagesToPDF(pages [][]byte) ([]byte, error) {
 	objects := []obj{{body: []byte("<< /Type /Catalog /Pages 2 0 R >>")}, {}}
 	pageIDs := make([]int, len(pages))
 	imageIDs := make([]int, len(pages))
+	bounds := make([]image.Rectangle, len(pages))
 	for i, data := range pages {
 		img, _, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
@@ -364,8 +333,9 @@ func imagesToPDF(pages [][]byte) ([]byte, error) {
 		if err := jpeg.Encode(&jpegData, img, &jpeg.Options{Quality: 95}); err != nil {
 			return nil, err
 		}
+		bounds[i] = img.Bounds()
 		imageIDs[i] = len(objects) + 1
-		objects = append(objects, obj{body: append([]byte(fmt.Sprintf("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n", img.Bounds().Dx(), img.Bounds().Dy(), jpegData.Len())), append(jpegData.Bytes(), []byte("\nendstream")...)...)})
+		objects = append(objects, obj{body: append([]byte(fmt.Sprintf("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n", bounds[i].Dx(), bounds[i].Dy(), jpegData.Len())), append(jpegData.Bytes(), []byte("\nendstream")...)...)})
 		pageIDs[i] = len(objects) + 1
 		objects = append(objects, obj{})
 	}
@@ -375,11 +345,11 @@ func imagesToPDF(pages [][]byte) ([]byte, error) {
 	}
 	objects[1].body = []byte(fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), len(kids)))
 	for i, id := range pageIDs {
-		img, _, _ := image.Decode(bytes.NewReader(pages[i]))
-		content := fmt.Sprintf("q\n%d 0 0 %d 0 0 cm\n/Im%d Do\nQ\n", img.Bounds().Dx(), img.Bounds().Dy(), i)
+		width, height := bounds[i].Dx(), bounds[i].Dy()
+		content := fmt.Sprintf("q\n%d 0 0 %d 0 0 cm\n/Im%d Do\nQ\n", width, height, i)
 		contentID := len(objects) + 1
 		objects = append(objects, obj{body: []byte(fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(content), content))})
-		objects[id-1].body = []byte(fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << /XObject << /Im%d %d 0 R >> >> /Contents %d 0 R >>", img.Bounds().Dx(), img.Bounds().Dy(), i, imageIDs[i], contentID))
+		objects[id-1].body = []byte(fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << /XObject << /Im%d %d 0 R >> >> /Contents %d 0 R >>", width, height, i, imageIDs[i], contentID))
 	}
 	var out bytes.Buffer
 	out.WriteString("%PDF-1.4\n")
@@ -397,9 +367,4 @@ func imagesToPDF(pages [][]byte) ([]byte, error) {
 	}
 	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
 	return out.Bytes(), nil
-}
-
-func shortSHA(data []byte) string {
-	digest := sha256.Sum256(data)
-	return hex.EncodeToString(digest[:])[:16]
 }

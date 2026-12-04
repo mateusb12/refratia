@@ -4,19 +4,18 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // absentOr marks an expectation "this value or absent, never another".
 type absentOr float64
 
-// checkRealIndices extracts every real Pentacam document (gitignored
-// frontend/data; absent -> skip) and compares one topometric index per
+// checkRealIndices extracts every corpus Pentacam document and compares one topometric index per
 // folder/eye. Values are the printed indices (verified ground truth).
 func checkRealIndices(t *testing.T, field string, want map[string]map[string]any) {
-	files, _ := filepath.Glob("../../../../../frontend/data/*/PENTACAM*.pdf")
-	if len(files) == 0 {
-		t.Skip("no real Pentacam documents available")
-	}
+	files := testcorpus.Glob(t, "*/PENTACAM*.pdf")
+	checked := 0
 	for _, f := range files {
 		folder := filepath.Base(filepath.Dir(f))
 		name := strings.ToUpper(filepath.Base(f))
@@ -28,6 +27,7 @@ func checkRealIndices(t *testing.T, field string, want map[string]map[string]any
 		if !ok {
 			continue
 		}
+		checked++
 		exam := cachedExtractPDF(t, f)
 		section, _ := exam["topometric_indices_8mm"].(map[string]any)
 		got, present := section[field].(float64)
@@ -41,6 +41,13 @@ func checkRealIndices(t *testing.T, field string, want map[string]map[string]any
 				t.Errorf("%s %s: %s %v (present=%v), want %v", folder, eye, field, got, present, e)
 			}
 		}
+	}
+	expected := 0
+	for _, eyes := range want {
+		expected += len(eyes)
+	}
+	if checked != expected {
+		t.Fatalf("checked %d documents, want %d: a fixture was renamed or removed", checked, expected)
 	}
 }
 

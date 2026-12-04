@@ -1,17 +1,22 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"refratia/backend/src/features/fileIdentification/extractionfields"
+	"refratia/backend/src/shared/examtype"
+)
 
 func TestCompareAndAge(t *testing.T) {
 	dp := 1
-	sp := SpecField{Decimals: &dp}
-	if !compareField("k1_d", FieldValue{Value: 43.2}, sp, 43.24) || compareField("k1_d", FieldValue{Value: 43.2}, sp, 43.3) {
+	sp := extractionfields.FieldSpec{DecimalsPrinted: &dp}
+	if !compareField(FieldValue{Value: 43.2}, sp, 43.24) || compareField(FieldValue{Value: 43.2}, sp, 43.3) {
 		t.Fatal("numeric rounding compare")
 	}
-	if !compareField("coma_z31_5mm_um", FieldValue{Value: 0.097}, SpecField{Decimals: func() *int { d := 3; return &d }()}, "0.097 µm @ 151°") {
+	if !compareField(FieldValue{Value: 0.097}, extractionfields.FieldSpec{DecimalsPrinted: func() *int { d := 3; return &d }()}, "0.097 µm @ 151°") {
 		t.Fatal("coma string")
 	}
-	if !compareField("x", FieldValue{Value: "Autorrefração"}, SpecField{}, "autorrefracao") {
+	if !compareField(FieldValue{Value: "Autorrefração"}, extractionfields.FieldSpec{}, "autorrefracao") {
 		t.Fatal("accent fold")
 	}
 	a := map[string]any{"patient": map[string]any{"birth_date": ""}, "age": 0.0}
@@ -32,10 +37,7 @@ func TestNameAndDuplicates(t *testing.T) {
 	}
 }
 
-func TestABCDAndNotEvaluable(t *testing.T) {
-	if composeABCD(map[string]any{"a": 0.2, "b": 0.3, "c": 0.3, "d": nil}) != "A0 B0 C0 D" {
-		t.Fatal("abcd compose")
-	}
+func TestNotEvaluable(t *testing.T) {
 	ps := []*PatientRun{{Slug: "x", Fields: []FieldRes{{ExamType: "e", Field: "f", Outcome: "missing"}, {ExamType: "e", Field: "g", Outcome: "missing", PathSeen: true}}}}
 	markContractMismatch(ps)
 	if ps[0].Fields[0].Outcome != "contract_mismatch" || ps[0].Fields[1].Outcome != "missing" {
@@ -45,14 +47,19 @@ func TestABCDAndNotEvaluable(t *testing.T) {
 	g.Expected.Count = 2
 	sn := &Snaps{Pre: &Snap{}, Post1: &Snap{Objects: map[string]int64{}}, Post2: &Snap{}, Post3: &Snap{}, CS1: 200, CS2: 200, CS3: 200}
 	cks, _ := evalPersistence(g, sn)
-	ne := 0
+	byName := map[string]Check{}
 	for _, c := range cks {
-		if c.NE {
-			ne++
-		}
+		byName[c.Name] = c
 	}
-	if ne != 4 {
-		t.Fatalf("with 0 rows 4 checks are not evaluable, got %d", ne)
+	// No exam rows: the count check fails, and the checks that inspect rows
+	// are not evaluable rather than vacuously passing.
+	if c := byName["exam_row_count"]; c.OK || c.NE {
+		t.Fatalf("exam_row_count with 0 of 2 rows: %+v", c)
+	}
+	for _, name := range []string{"exam_rows_match_expected", "exam_patient_id_matches_patient", "case_id_consistent", "exam_objects_exist_with_size"} {
+		if c, ok := byName[name]; !ok || !c.NE || c.OK {
+			t.Errorf("%s must be not evaluable with no rows: %+v", name, c)
+		}
 	}
 }
 
@@ -72,21 +79,25 @@ func TestPlaceholderWhereNullIsIncorrect(t *testing.T) {
 
 func TestOutOfProtocolFieldsAreOptional(t *testing.T) {
 	g := &GT{Files: []GTFile{
-		{ExamType: "photo", Fields: map[string]map[string]FieldValue{"OD": {"x": {Value: 1, Verification: "agent_visual", ProtocolRole: "decisive"}}}},
-		{ExamType: "topo", Fields: map[string]map[string]FieldValue{"OD": {"x": {Value: 1, Verification: "agent_visual", ProtocolRole: "decisive"}}}},
+		{ExamType: examtype.AnteriorSegment, Fields: map[string]map[string]FieldValue{"OD": {"x": {Value: 1, Verification: "agent_visual", ProtocolRole: "decisive"}}}},
+		{ExamType: examtype.Pentacam, Fields: map[string]map[string]FieldValue{"OD": {"x": {Value: 1, Verification: "agent_visual", ProtocolRole: "decisive"}}}},
 	}}
-	spec := &Spec{InProtocol: map[string]bool{"photo": false, "topo": true}}
+	spec := &extractionfields.Spec{}
 	res := scorePatient("p", g, spec, nil, nil)
 	for _, r := range res {
-		if want := r.ExamType == "topo"; r.Required() != want {
+		if want := r.ExamType == examtype.Pentacam; r.Required() != want {
 			t.Fatalf("%s: required=%v, want %v (role %s)", r.ExamType, r.Required(), want, r.Role)
 		}
 	}
 }
 
+// A typed (numeric) axis is compared by value, like its printed form.
 func TestTypedComaAxisIsCompared(t *testing.T) {
 	d := 0
-	if !compareField("coma_z31_5mm_axis_deg", FieldValue{Value: 207.0}, SpecField{Kind: "int", Decimals: &d}, 207.0) {
-		t.Fatal("typed axis equal to ground truth must pass")
+	spec := extractionfields.FieldSpec{Kind: "int", DecimalsPrinted: &d}
+	for got, want := range map[any]bool{207.0: true, "207°": true, 208.0: false, nil: false} {
+		if compareField(FieldValue{Value: 207.0}, spec, got) != want {
+			t.Errorf("axis 207 vs %v: want match=%v", got, want)
+		}
 	}
 }

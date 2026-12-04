@@ -2,22 +2,15 @@ package retinography
 
 import (
 	"context"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 func TestExtractRealRetinaFixtures(
 	t *testing.T,
 ) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	if _, err := exec.LookPath("tesseract"); err != nil {
-		t.Skip("tesseract não instalado")
-	}
-
 	type fixture struct {
 		path         string
 		patientID    string
@@ -27,57 +20,25 @@ func TestExtractRealRetinaFixtures(
 
 	fixtures := []fixture{
 		{
-			path: filepath.Join(
-				"..",
-				"..",
-				"..",
-				"frontend",
-				"data",
-				"francisco",
-				"RETINA__OD__JOAO_FRANCISCO_DE_AGUIAR__20260828_163710.jpeg",
-			),
+			path:         "francisco/RETINA__OD__JOAO_FRANCISCO_DE_AGUIAR__20260828_163710.jpeg",
 			patientID:    "JOAO FRANCISCO DE AGUIAR",
 			eye:          "OD",
 			examDateTime: "2026-08-28 16:37:10",
 		},
 		{
-			path: filepath.Join(
-				"..",
-				"..",
-				"..",
-				"frontend",
-				"data",
-				"francisco",
-				"RETINA__OS__JOAO_FRANCISCO_DE_AGUIAR__20260828_163738.jpeg",
-			),
+			path:         "francisco/RETINA__OS__JOAO_FRANCISCO_DE_AGUIAR__20260828_163738.jpeg",
 			patientID:    "JOAO FRANCISCO DE AGUIAR",
 			eye:          "OS",
 			examDateTime: "2026-08-28 16:37:38",
 		},
 		{
-			path: filepath.Join(
-				"..",
-				"..",
-				"..",
-				"frontend",
-				"data",
-				"rolmey",
-				"RETINA__OD__ROLMEY_ARANTES_SILVA__20260730_120822.jpeg",
-			),
+			path:         "rolmey/RETINA__OD__ROLMEY_ARANTES_SILVA__20260730_120822.jpeg",
 			patientID:    "ROLMEY ARANTES SILVA",
 			eye:          "OD",
 			examDateTime: "2026-07-30 12:08:22",
 		},
 		{
-			path: filepath.Join(
-				"..",
-				"..",
-				"..",
-				"frontend",
-				"data",
-				"rolmey",
-				"RETINA__OS__ROLMEY_ARANTES_SILVA__20260730_121009.jpeg",
-			),
+			path:         "rolmey/RETINA__OS__ROLMEY_ARANTES_SILVA__20260730_121009.jpeg",
 			patientID:    "ROLMEY ARANTES SILVA",
 			eye:          "OS",
 			examDateTime: "2026-07-30 12:10:09",
@@ -85,23 +46,10 @@ func TestExtractRealRetinaFixtures(
 	}
 
 	for _, tc := range fixtures {
-		tc := tc
-
 		t.Run(
 			filepath.Base(tc.path),
 			func(t *testing.T) {
-				data, err := os.ReadFile(tc.path)
-
-				if os.IsNotExist(err) {
-					t.Skipf(
-						"fixture ausente: %s",
-						tc.path,
-					)
-				}
-
-				if err != nil {
-					t.Fatal(err)
-				}
+				data := testcorpus.Read(t, tc.path)
 
 				result, err := Extract(
 					context.Background(),

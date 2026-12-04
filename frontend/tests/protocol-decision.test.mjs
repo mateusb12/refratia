@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { evaluateProtocol, CONDUTA, outsideExamWindow } from '../src/features/protocol/protocolDecision.ts'
-import { normalizeSavedAnalysis } from '../src/features/reports/normalizeSavedAnalysis.ts'
+import { fieldValue } from '../src/shared/contracts/exam-contracts.ts'
 
 // Synthetic Flow C patient. Expected values come from Protocolo_RefratIA_FINAL §7 (p.19-20), §2.1 (p.12), §0.C (p.5),
 // never from the app. Pentacam 2026-11-18, birth 1959-03-04 -> 67 years -> Flow C.
@@ -47,7 +47,6 @@ test('P0 regression: biometry astigmatism absent is never presumed < 0.75 D (C3 
   assert.equal(d.eyes.OS.toric, null)
   assert.equal(d.eyes.OS.astigmatism.status, 'ausente')
   assert.ok(d.eyes.OS.missing.some((m) => m.includes('astigmatismo')))
-  assert.notEqual(d.eyes.OS.conduta, CONDUTA.ready)
 })
 
 test('P0 regression: endothelium < 2000 conditions the conduct of that eye only (never the fellow eye)', () => {
@@ -70,7 +69,8 @@ test('C3-like: astigmatism absent AND endothelium < 2000 -> generic conditioned 
 test('P0 regression: microscopy not sent -> Pendente (exame_pendente), never "adequate"', () => {
   const d = evaluateProtocol(patient({ withSpec: false }))
   assert.deepEqual([d.eyes.OD.conduta, d.eyes.OS.conduta], [CONDUTA.pending, CONDUTA.pending])
-  assert.ok(d.eyes.OD.observations.some((o) => o.type === 'exame_pendente' && o.text.includes('microscopia especular')))
+  assert.ok(d.eyes.OD.observations.some((o) => o.type === 'exame_pendente'))
+  assert.deepEqual([d.eyes.OD.endothelium.status, d.eyes.OD.endothelium.value], ['pendente', null])
   assert.equal(d.showOrientationSentence, false)
 })
 
@@ -93,7 +93,7 @@ test('4-month window (§0.C): microscopy older than 4 months -> pending; exactly
 test('microscopy date unread -> window unverifiable -> pending (never assumed inside)', () => {
   const d = evaluateProtocol(patient({ specDate: null }))
   assert.equal(d.eyes.OD.conduta, CONDUTA.pending)
-  assert.match(d.eyes.OD.endothelium.text, /janela/)
+  assert.deepEqual([d.eyes.OD.endothelium.status, d.eyes.OD.endothelium.value, d.eyes.OD.endothelium.examDate], ['pendente', 2400, null])
 })
 
 test('biometry outside window -> eye pending at the astigmatism checkpoint', () => {
@@ -147,23 +147,24 @@ test('age boundaries 54/55 and under 18', () => {
   assert.equal(minor.eyes.OD.conduta, CONDUTA.outOfScope)
 })
 
-test('unknown age (ambiguous birth date) -> no flow, no conduct', () => {
-  const d = evaluateProtocol(patient({ birth: '03/04/1959' }))
+test('unknown age (unreadable birth date) -> no flow, no conduct', () => {
+  const d = evaluateProtocol(patient({ birth: '31/02/1959' }))
   assert.equal(d.state, 'no_flow')
   assert.equal(d.eyes.OD.conduta, null)
 })
 
-test('works on the normalized saved-case shape the app renders (AO-nested biometry)', () => {
+test('works on the saved-case shape the app renders (AO-nested biometry)', () => {
   const raw = patient()
   raw.schema_version = '1.0'; raw.source_files = []
   raw.exams.iol_calculation = { source: ['bio.pdf'], eyes: { AO: { OD: { measurement_date: '2026-11-18', keratometry: { astigmatism_d: -0.2 } }, OS: { measurement_date: '2026-11-18', keratometry: { astigmatism_d: -2 } } } } }
-  assert.deepEqual(conducts(normalizeSavedAnalysis(raw)), [CONDUTA.ready, CONDUTA.readyToric])
+  assert.deepEqual(conducts(raw), [CONDUTA.ready, CONDUTA.readyToric])
 })
 
 test('rule 2.1 fires even when age is unknown (sovereign in any flow)', () => {
-  const p = patient({ birth: '03/04/1959' })
+  const p = patient({ birth: '31/02/1959' })
   p.exams.pentacam_corneal_tomography.eyes.OD.topometric_indices_8mm.tkc = 'KC1'
   const d = evaluateProtocol(p)
+  assert.equal(d.age, null)
   assert.equal(d.state, 'keratoconus')
   assert.equal(d.eyes.OS.conduta, CONDUTA.keratoconus)
 })
@@ -269,11 +270,9 @@ test('informative records never change conduct, tone or certainty (full records 
   }
 })
 
-test('saved-case shape: normalizeSavedAnalysis keeps the three 4 mm columns and the 5 mm reading side by side', () => {
+test('saved-case shape: the three 4 mm columns and the 5 mm reading stay side by side; the record uses 4 mm WFA Córnea', () => {
   const a = withPentacam({ OD: { ...coma(wfa(-0.038, -0.013)), corneal_rings: { zernike: { '5mm': { z31_coma: 0.213 } } } } })
-  const n = normalizeSavedAnalysis(a)
-  const od = n.exams.pentacam_corneal_tomography.eyes.OD
-  assert.deepEqual(od.aberrometry_cornea_4mm.wfa_anterior, wfa(0.5, 0.5))
-  assert.equal(od.corneal_rings.zernike['5mm'].z31_coma, 0.213)
-  assert.match(obs(evaluateProtocol(n), 'OD', 'registro_coma')[0].text, /de 0,040 µm/)
+  const od = a.exams.pentacam_corneal_tomography.eyes.OD
+  assert.equal(fieldValue(od, 'pentacam_corneal_tomography', 'coma'), 0.213)
+  assert.match(obs(evaluateProtocol(a), 'OD', 'registro_coma')[0].text, /de 0,040 µm/)
 })

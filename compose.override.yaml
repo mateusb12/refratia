@@ -41,9 +41,6 @@ services:
   frontend:
     build:
       dockerfile: frontend/Dockerfile.dev
-      args:
-        VITE_API_URL: ${VITE_API_URL:-http://localhost:3000}
-        VITE_SHOW_DEMO_CASES: ${VITE_SHOW_DEMO_CASES:-true}
     working_dir: /app
     volumes:
       - .:/app

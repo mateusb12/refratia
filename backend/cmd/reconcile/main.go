@@ -9,18 +9,21 @@ import (
 	"os"
 
 	"refratia/backend/src/features/persistence/reconcile"
+	"refratia/backend/src/shared/config"
 	"refratia/backend/src/shared/database"
 	"refratia/backend/src/shared/fileStorage"
 )
 
 func main() {
 	ctx := context.Background()
-	db, err := database.Open(ctx)
+	settings, err := config.Load()
+	check(err)
+	db, err := database.Open(ctx, settings.Database)
 	check(err)
 	defer db.Close()
-	client, err := fileStorage.New(ctx)
+	store, err := fileStorage.New(ctx, settings.Storage)
 	check(err)
-	findings, err := reconcile.Run(ctx, db.Gorm, client, os.Getenv("BUCKET_NAME"))
+	findings, err := reconcile.Run(ctx, db.Gorm, store)
 	check(err)
 	for _, f := range findings {
 		fmt.Printf("%s\t%s\n", f.Kind, f.Detail)

@@ -4,26 +4,22 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gorm.io/gorm"
 
-	"refratia/backend/src/shared/database"
-	"refratia/backend/src/shared/fileStorage"
 	"refratia/backend/src/shared/httpresponse"
 	progress "refratia/backend/src/shared/progress"
 )
 
 // liveRun keeps the progress events of an analyze that is still running, so a
 // browser that reconnects can replay them and follow the rest.
-// ponytail: in memory, one process; a restart fails the run (see
-// database.migrateIntakeRuns) and the file checkpoints make the re-run cheap.
+// ponytail: in memory, one process; a restart fails the run (see Migrate)
+// and the file checkpoints make the re-run cheap.
 type liveRun struct {
+	id     uint
 	mutex  sync.Mutex
 	events []progress.Event
 	done   bool
@@ -34,7 +30,7 @@ type liveRun struct {
 var liveRuns sync.Map // run ID -> *liveRun
 
 func startLiveRun(runID uint, cancel func()) *liveRun {
-	run := &liveRun{wake: make(chan struct{}), cancel: cancel}
+	run := &liveRun{id: runID, wake: make(chan struct{}), cancel: cancel}
 	liveRuns.Store(runID, run)
 	return run
 }
@@ -63,7 +59,7 @@ func (run *liveRun) result() any {
 	}
 	run.mutex.Lock()
 	defer run.mutex.Unlock()
-	if last := len(run.events) - 1; last >= 0 && run.events[last].Type == "result" {
+	if last := len(run.events) - 1; last >= 0 && run.events[last].Type == progress.EventResult {
 		return run.events[last].Payload
 	}
 	return nil
@@ -78,12 +74,7 @@ func (run *liveRun) finish() {
 	close(run.wake)
 	run.wake = make(chan struct{})
 	run.mutex.Unlock()
-	liveRuns.Range(func(key, value any) bool {
-		if value == run {
-			liveRuns.Delete(key)
-		}
-		return true
-	})
+	liveRuns.Delete(run.id)
 }
 
 // ServeRun routes /api/intakes/runs/{id}/stream (GET) and
@@ -112,13 +103,9 @@ func (handler Handler) ServeRun(responseWriter http.ResponseWriter, request *htt
 // so far, then the live ones; a finished run sends its outcome from the table.
 func (handler Handler) streamRun(responseWriter http.ResponseWriter, request *http.Request, runID uint) {
 	value, live := liveRuns.Load(runID)
-	var row database.IntakeRun
+	var row IntakeRun
 	if !live {
-		if handler.Database == nil {
-			httpresponse.WriteError(responseWriter, http.StatusNotFound, "execução não encontrada")
-			return
-		}
-		findError := handler.Database.Where("kind = ?", "analyze").First(&row, runID).Error
+		findError := handler.Database.Where("kind = ?", KindAnalyze).First(&row, runID).Error
 		if errors.Is(findError, gorm.ErrRecordNotFound) {
 			httpresponse.WriteError(responseWriter, http.StatusNotFound, "execução não encontrada")
 			return
@@ -129,7 +116,7 @@ func (handler Handler) streamRun(responseWriter http.ResponseWriter, request *ht
 		}
 		// The run finished between the lookups: the row is final by now.
 		if value, live = liveRuns.Load(runID); live {
-			row = database.IntakeRun{}
+			row = IntakeRun{}
 		}
 	}
 
@@ -164,10 +151,11 @@ func (handler Handler) streamRun(responseWriter http.ResponseWriter, request *ht
 	}
 	_ = json.Unmarshal([]byte(row.Details), &details)
 	switch {
-	case row.Status == database.RunDone && details.Result != nil:
-		resignPreviewFiles(request, details.Result)
+	case row.Status == RunDone && details.Result != nil:
+		// The links signed when the run finished may have expired.
+		handler.Storage.SignFiles(request.Context(), details.Result["files"], "key", nil)
 		stream.WriteResult(details.Result)
-	case row.Status == database.RunCancelled:
+	case row.Status == RunCancelled:
 		stream.WriteError(http.StatusConflict, "Análise cancelada. Os resultados já processados foram preservados.")
 	default:
 		message := details.Error
@@ -179,28 +167,5 @@ func (handler Handler) streamRun(responseWriter http.ResponseWriter, request *ht
 			status = http.StatusInternalServerError
 		}
 		stream.WriteError(status, message)
-	}
-}
-
-// resignPreviewFiles refreshes the preview links of a stored result; the ones
-// signed when the run finished may have expired.
-func resignPreviewFiles(request *http.Request, result map[string]any) {
-	files, _ := result["files"].([]any)
-	presigner, presignError := fileStorage.NewPresigner(request.Context())
-	if presignError != nil {
-		return
-	}
-	for _, item := range files {
-		file, _ := item.(map[string]any)
-		key, _ := file["key"].(string)
-		if key == "" {
-			continue
-		}
-		if signed, signError := presigner.PresignGetObject(request.Context(), &s3.GetObjectInput{
-			Bucket: aws.String(os.Getenv("BUCKET_NAME")),
-			Key:    aws.String(key),
-		}); signError == nil {
-			file["signed_url"] = signed.URL
-		}
 	}
 }

@@ -35,7 +35,7 @@ Totals over the app contract fields that have a valid ground-truth value:
 |---|---|---|
 | `intake_handlers.go` `analyzeIntakeHandler` | Reads the multipart upload. Applies the frontend `classifications` (by sha256), otherwise falls back to the filename. | The filename fallback (l.138-142) stores the **contract key** (`pentacam_corneal_tomography`) in `Metadata.ExamType`. Every consumer expects the **label** (`PENTACAM`). See RC-6. |
 | `features/intake/classification.go` | `CanonicalClassificationFromFilename` (structured `TYPE__EYE__NAME__TS` plus a free-form regex), `ParseClassifications`, `ExamTypeFromContract`, and the PDF page-count prefilter. | PDFs are classified **only** by filename. The prefilter says "8–10 pages ⇒ Pentacam", but real Pentacams have 9, 11 or 12 pages. There is no content-based classification, so `526c239f-TOPO.pdf` and `CORNEA__*` are never typed. |
-| `frontend/.../filenameClassification.ts`, `local_extraction.go localExamTypeFromFilename` | Two more filename classifiers. | That makes three rule sets that can drift apart. |
+| `frontend/.../filenameClassification.ts` (now `frontend/src/shared/contracts/examCatalog.ts` `classifyFilename`), `local_extraction.go localExamTypeFromFilename` | Two more filename classifiers. | That makes three rule sets that can drift apart. |
 | `extraction.go` `extractPatient` | Runs local extraction, then gaps, then the optional OpenAI fallback, then IOL repair (OpenAI), then `enrichSourceFiles`. | It must stay key-less. Without a key, gaps are only recorded. |
 | `local_extraction.go` `extractPatientLocal` | Per-file dispatch by `ExamType` label. RETINA and MICROSCOPIA_ESPECULAR go to their extractors. Any other non-PDF is marked "identified". PDFs go to AUTO, EYESUITE or PENTACAM. An unknown PDF tries EyeSuite, then Pentacam. | <ul><li>Any non-PDF other than RETINA/MICROSCOPIA is never extracted (for example the photographed AUTO).</li><li>The unknown-type path emits **no `file_result`**.</li><li>The `try*Local` functions return `bool`, so the failure reason is thrown away.</li></ul> |
 | `pentacam_integration.go` | `DetectEye`, `ExtractPDF`, `ExtractIdentity`. Merges identity into `patient` and `verificacao_identidade`. Computes Pentacam gaps. | `mergeLocalPatientIdentity` canonicalizes the birth date **before** it appends its own `verificacao_identidade` entry. So `patient.birth_date` keeps the **raw** device string (l.99-103). |
@@ -51,7 +51,7 @@ Totals over the app contract fields that have a valid ground-truth value:
 | `features/patient/identity.go` `CanonicalBirthDate` (HEAD) | Infers the date order **globally across all documents** from `timestamp_lido`. A conflict or ambiguity yields no birth date. | Core of RC-2. It is being rewritten by the persistence agent (`ResolveBirthDate`, per-document). |
 | `shared/examdate/examdate.go` `FromOCR` | `a/b/yyyy` is read as DMY unless b>12. | It knows nothing about the device. The Pentacam prints MDY. |
 | `shared/ocr/tsv.go` `GroupRows(words, tolPx)` | Row grouping. | The tolerance is in absolute pixels (10/12/40) at any DPI. |
-| `frontend/src/App.tsx` `reportHeaderSummary` + `utils/date.ts calculateAge` | Age = `patient.birth_date` against the **first** `verificacao_identidade[].timestamp_lido`. | <ul><li>Accepts `age === 0`.</li><li>Raw MDY strings are parsed as DMY unless day > 12.</li><li>The reference date depends on file order.</li></ul> |
+| `frontend/src/App.tsx` `reportHeaderSummary` + `utils/date.ts calculateAge` (now `frontend/src/features/reports/reportModel.ts` `reportHeaderSummary` + `frontend/src/features/protocol/clinicalFlow.ts` `ageAt`, which rejects age 0) | Age = `patient.birth_date` against the **first** `verificacao_identidade[].timestamp_lido`. | <ul><li>Accepts `age === 0`.</li><li>Raw MDY strings are parsed as DMY unless day > 12.</li><li>The reference date depends on file order.</li></ul> |
 | `intake/benchmark/fields.go` | `/api/benchmark/extract-fields`: per-file `benchmarkField{key,label,found,value}`. | Requires structured filenames. It is the closest existing thing to per-field diagnostics. |
 
 ## 2. Corpus facts that the code does not model
@@ -139,7 +139,7 @@ The stages are those of `contracts.md` C4: classification, recognition, region, 
 
 ### Why age becomes 0 (traced)
 
-- The frontend computes age in `App.tsx:117-122`. It calls `calculateAge(formatBirthDate(patient.birth_date), first verificacao.timestamp_lido)`. `calculateAge` returns `age >= 0 ? age : null`, so **0 is accepted as a real age** and drives Fluxo A.
+- (Historical: `calculateAge` has since been removed; age is now `ageAt` in `frontend/src/features/protocol/clinicalFlow.ts`, which treats 0 as unknown.) The frontend computes age in `App.tsx:117-122`. It calls `calculateAge(formatBirthDate(patient.birth_date), first verificacao.timestamp_lido)`. `calculateAge` returns `age >= 0 ? age : null`, so **0 is accepted as a real age** and drives Fluxo A.
 - Age 0 means the birth year equals the reference year. That happens when the birth date is the exam date:
   - **HEAD:** Pentacam `dateAfterLabel` falls through to the "Data de Exame" row (F8, reproduced). Nothing downstream checks that birth < exam date or that age ≥ 18.
   - **Before `3e5a061`:** the birth date was simply "the first `d/d/yyyy` anywhere on the page" (`git show 3e5a061^:backend/features/pentacam/identity.go`). That is very likely the original age-0 source.
@@ -171,7 +171,7 @@ The stages are those of `contracts.md` C4: classification, recognition, region, 
 | `c89e0f6` | `pentacamPageLayoutFor` added with only the `pageCount == 11` branch | Fixed gorete/creso OS. 9-page reports were never handled, even though the code comment in `classification.go` claims "relatórios completos observados chegam com 9 páginas" |
 | `cell_ocr.go` comments | "Fixtures reais <patient>: OD = 44.2 D; OS = 45.5 D". PSM lists chosen per field after one runtime ("PSM 13 confundiu 45.5 com 41.5 no Alpine") | Per-field, per-runtime voting tuned to single values |
 
-Each fix was validated against one folder's fixtures. No test runs the whole corpus, so a region nudge that fixes one layout silently breaks another (F1–F5). The only integration tests (`REFRATIA_RUN_INTEGRATION_TESTS=1`) cover the creso and gorete Pentacams.
+Each fix was validated against one folder's fixtures. No test runs the whole corpus, so a region nudge that fixes one layout silently breaks another (F1–F5). The only integration tests (`REFRATIA_RUN_INTEGRATION_TESTS=1`, historical, that switch has since been removed; gating is now `backend/src/shared/testenv` and `backend/src/shared/testcorpus`) cover the creso and gorete Pentacams.
 
 ## 5. Root causes, ranked by impact
 
@@ -214,7 +214,7 @@ Each step must leave the whole-corpus harness/benchmark no worse on **every** fo
    - Run one TSV OCR per screen and find the label word (`K1`, `Km`, `Astig.`, `ISV`, `ART max`, `Z40`, `Prof.Câmara Ant.(Int.)`…).
    - Take the value box as the label's row band, to the right of the label, up to the next label. Then run the existing threshold×PSM voting on that dynamic box.
    - Keep the current fixed boxes only as a fallback, and record them as `strategy:"fixed_box"`.
-   - Delete the per-field decimal hacks. Use field-format rules from `_field_spec.json` ("printed decimals") in a single normalizer that **preserves the sign**.
+   - Delete the per-field decimal hacks. Use field-format rules from `backend/src/features/fileIdentification/extractionfields/field_spec.json` ("printed decimals") in a single normalizer that **preserves the sign**.
    - Binarize per colour channel (max(R,G,B) darkness) so red and blue values survive (F5).
 3. **Per-document dates with an explicit device order.**
    - OCR-owned files: `features/pentacam/identity.go`, `features/eyesuite/parser.go`, `shared/examdate/examdate.go`, `pentacam_integration.go`, `local_extraction.go`.
@@ -233,7 +233,7 @@ Each step must leave the whole-corpus harness/benchmark no worse on **every** fo
      - 18 ≤ age ≤ 110 at the exam date
      - otherwise status `conflicting`/`unreadable`, never a value
    - Frontend (lead/frontend owner): `calculateAge` should reject `age < 18`, or at least `0`, and show "revisar".
-5. **Validation layer driven by `_field_spec.json`.**
+5. **Validation layer driven by `backend/src/features/fileIdentification/extractionfields/field_spec.json`.**
    - New file: `features/extractionfields/validate.go` (or `shared/fields`). Called from `local_extraction.go`.
    - Rules: plausible range, printed decimals, step (refraction 0.25 D), integer-ness (ISV, ARTmax, cell density), axis 0–180, sign rules.
    - An out-of-domain value becomes status `unreadable` with stage `validation`. Its raw text is kept in the local diagnostics only.
@@ -327,7 +327,7 @@ Rules that keep patient data out of logs:
 
 - Reproduced: gorete AUTO emitted axis 188 and cylinder -1.58 as `extracted` (F6/F11). Tests: `features/extractionfields/validate_test.go` (synthetic eyes), `field_diagnostics_test.go`.
 - Cause: no per-field domain check between extractor and analysis.
-- Change: new `features/extractionfields` (embeds a copy of `_field_spec.json`, drift-guarded by a test). Rules from the spec: plausible range, printed decimals, integer kind; plus the device step 0.25 D for refraction (not in the spec, kept as a small table in code). Failing values are removed (never coerced) and reported `unreadable/validation` with a templated error. Every spec field of every touched eye gets one C4 diagnostic (`valid|missing|unreadable`). `field_diagnostics.go` snapshots eyes before each file and validates what changed; it runs by `defer` inside each `tryExtract*Local` so values are cleaned before the file result is emitted or checkpointed. Diagnostics go in `analysis.extraction_diagnostics`; stdout gets only `sha[:8] exam eye field status stage` for unreadable fields.
+- Change: new `features/extractionfields` (embeds a copy of `_field_spec.json`, drift-guarded by a test; historical: the `backend/benchmark/groundtruth/_field_spec.json` original has since been removed, `backend/src/features/fileIdentification/extractionfields/field_spec.json` is now the only copy). Rules from the spec: plausible range, printed decimals, integer kind; plus the device step 0.25 D for refraction (not in the spec, kept as a small table in code). Failing values are removed (never coerced) and reported `unreadable/validation` with a templated error. Every spec field of every touched eye gets one C4 diagnostic (`valid|missing|unreadable`). `field_diagnostics.go` snapshots eyes before each file and validates what changed; it runs by `defer` inside each `tryExtract*Local` so values are cleaned before the file result is emitted or checkpointed. Diagnostics go in `analysis.extraction_diagnostics`; stdout gets only `sha[:8] exam eye field status stage` for unreadable fields.
 - Limit, stated plainly: ISV=44 on the nine-page Pentacams is inside the spec range 0..300, so validation cannot catch it. It is fixed at the source in step c (wrong screen). ISV 7/2 (leading 1 lost) is also in range.
 - Whole-corpus effect (scratch harness, affected file only): maria-gorete AUTO 4 ok / 2 wrong / 0 missing -> 4 / 0 / 2 (wrong values became missing).
 

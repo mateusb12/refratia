@@ -26,32 +26,33 @@ import (
 )
 
 var (
-	output  *os.File
 	writeMu sync.Mutex
 	runID   string
 )
 
-func init() {
+// output opens the REFRATIA_PROFILE file on first use (after config.Load may
+// have set it from .env); nil when profiling is off.
+var output = sync.OnceValue(func() *os.File {
 	path := os.Getenv("REFRATIA_PROFILE")
 	if path == "" {
-		return
+		return nil
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		os.Stderr.WriteString("profiling disabled: " + err.Error() + "\n")
-		return
+		return nil
 	}
-	output = file
 	runID = os.Getenv("REFRATIA_PROFILE_RUN")
 	if runID == "" {
 		random := make([]byte, 4)
 		rand.Read(random)
 		runID = hex.EncodeToString(random)
 	}
-}
+	return file
+})
 
 // Enabled reports whether spans are being written.
-func Enabled() bool { return output != nil }
+func Enabled() bool { return output() != nil }
 
 type request struct{ id, kind, label string }
 
@@ -64,7 +65,7 @@ type (
 // WithRequest tags ctx with the request every span below it belongs to.
 // label is an optional anonymous caller tag (the benchmark sends "p1/analyze").
 func WithRequest(ctx context.Context, id, kind, label string) context.Context {
-	if output == nil {
+	if output() == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, requestKey{}, request{id, kind, label})
@@ -72,7 +73,7 @@ func WithRequest(ctx context.Context, id, kind, label string) context.Context {
 
 // WithDoc tags ctx with the anonymous index of the uploaded document (0-based).
 func WithDoc(ctx context.Context, index int) context.Context {
-	if output == nil {
+	if output() == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, docKey{}, index)
@@ -89,7 +90,7 @@ type Span struct {
 
 // Start opens a span; End (or EndCmd) writes it.
 func Start(ctx context.Context, stage string) *Span {
-	if output == nil {
+	if output() == nil {
 		return nil
 	}
 	return &Span{ctx: ctx, stage: stage, start: time.Now()}
@@ -113,7 +114,7 @@ func (span *Span) Into(ctx context.Context) context.Context {
 
 // Annotate sets an attribute on the innermost span carried by ctx.
 func Annotate(ctx context.Context, key string, value any) {
-	if output == nil {
+	if output() == nil {
 		return
 	}
 	if span, _ := ctx.Value(spanKey{}).(*Span); span != nil {
@@ -231,7 +232,7 @@ func (span *Span) write(duration time.Duration, outcome string) {
 	span.mu.Unlock()
 	encoded = append(encoded, '\n')
 	writeMu.Lock()
-	output.Write(encoded) // O_APPEND: one write per line, unbuffered so a killed server loses nothing
+	output().Write(encoded) // O_APPEND: one write per line, unbuffered so a killed server loses nothing
 	writeMu.Unlock()
 }
 
@@ -244,7 +245,7 @@ type Phases struct {
 }
 
 func StartPhases(ctx context.Context, prefix string) *Phases {
-	if output == nil {
+	if output() == nil {
 		return nil
 	}
 	return &Phases{ctx: ctx, prefix: prefix}

@@ -96,11 +96,6 @@ func normalizeLaterality(value string) (string, bool) {
 	}
 }
 
-func parseCellDensity(text string) (float64, string, bool) {
-	value, contextText, _, ok := parseCellDensityDetailed(text)
-	return value, contextText, ok
-}
-
 func parseCellDensityDetailed(
 	text string,
 ) (float64, string, string, bool) {
@@ -284,8 +279,6 @@ func normalizeOCRText(value string) string {
 
 type panelOCRResult struct {
 	ExtraTexts []string
-	Processed  []byte
-	TSV        string
 	Text       string
 }
 
@@ -297,6 +290,14 @@ func ocrMicroscopyPanel(
 	panel panelRect,
 ) (panelOCRResult, error) {
 	return ocrMicroscopyPanelOpts(ctx, img, panel, true)
+}
+
+// panelVariants re-read a panel upscaled x3 with the darkest-channel grey,
+// auto-contrast and binarized, under two page segmentation modes.
+var panelVariants = []ocr.Variant{
+	{Scale: 3, PSM: 6, TSV: true}, {Scale: 3, PSM: 4, TSV: true},
+	{Scale: 3, Binarize: 60, PSM: 6, TSV: true}, {Scale: 3, Binarize: 60, PSM: 4, TSV: true},
+	{Scale: 3, Binarize: 120, PSM: 6, TSV: true}, {Scale: 3, Binarize: 120, PSM: 4, TSV: true},
 }
 
 // ocrMicroscopyPanelOpts with collectExtras=false stops at the first reading
@@ -312,67 +313,38 @@ func ocrMicroscopyPanelOpts(
 		return panelOCRResult{}, err
 	}
 
-	first, err := ocrPanelPNG(ctx, pngData, 6, 1)
+	words, err := document.OCRWords(ctx, pngData, 6)
 	if err != nil {
 		return panelOCRResult{}, err
 	}
+	main := panelOCRResult{Text: document.RowsText(words, 12)}
 
-	// The raw crop can lose whole rows (small, low-contrast text). Re-read the
-	// same panel upscaled x3 with the darkest-channel grey, auto-contrast and
-	// binarized, under two page segmentation modes. The first reading in which
-	// the density row is recognised is the main one; every other reading is
-	// kept to complete result-table rows the main one lacks.
-	crop := image.Rect(panel.x, panel.y, panel.x+panel.w, panel.y+panel.h)
-	main := first
-	mainOK := looksLikeSpecularMicroscopyText(first.Text)
+	// The raw crop can lose whole rows (small, low-contrast text), so the
+	// panel is re-read under panelVariants. The first reading in which the
+	// density row is recognised is the main one; every other reading is kept
+	// to complete result-table rows the main one lacks.
+	mainOK := looksLikeSpecularMicroscopyText(main.Text)
 	if mainOK && !collectExtras {
 		return main, nil
 	}
 	var extras []string
-	for _, variant := range []struct {
-		binarize int
-		psm      int
-	}{{0, 6}, {0, 4}, {60, 6}, {60, 4}, {120, 6}, {120, 4}} {
-		gray := ocr.PrepareGray(img, crop, 3, 0)
-		ocr.AutoContrast(gray)
-		if variant.binarize > 0 {
-			gray = ocr.Binarize(gray, variant.binarize)
+	crop := image.Rect(panel.x, panel.y, panel.x+panel.w, panel.y+panel.h)
+	ocr.ReadVariants(ctx, img, crop, panelVariants, func(variant ocr.Variant, tsv string) bool {
+		// The row tolerance is in pixels of the upscaled crop.
+		words, _ := ocr.ParseTSVWords(tsv)
+		text := document.RowsText(words, 12*variant.Scale)
+		if !mainOK && looksLikeSpecularMicroscopyText(text) {
+			main, mainOK = panelOCRResult{Text: text}, true
+			return collectExtras
 		}
-		encoded, encodeErr := ocr.EncodePNG(gray)
-		if encodeErr != nil {
-			continue
-		}
-		result, ocrErr := ocrPanelPNG(ctx, encoded, variant.psm, 3)
-		if ocrErr != nil {
-			continue
-		}
-		if !mainOK && looksLikeSpecularMicroscopyText(result.Text) {
-			main, mainOK = result, true
-			if !collectExtras {
-				break
-			}
-			continue
-		}
-		extras = append(extras, result.Text)
-	}
+		extras = append(extras, text)
+		return true
+	})
 	if !mainOK {
 		extras = nil
 	}
 	main.ExtraTexts = extras
 	return main, nil
-}
-
-// scale is the upscale factor of pngData: the row tolerance is in its pixels.
-func ocrPanelPNG(executionContext context.Context, pngData []byte, psm, scale int) (panelOCRResult, error) {
-	tsv, ocrError := ocr.RunTesseractTSVWithPSM(executionContext, pngData, psm)
-	if ocrError != nil {
-		return panelOCRResult{}, ocrError
-	}
-	words, _, parseError := ocr.ParseTSVWords(tsv)
-	if parseError != nil {
-		return panelOCRResult{}, parseError
-	}
-	return panelOCRResult{Processed: pngData, TSV: tsv, Text: document.RowsText(words, 12*scale)}, nil
 }
 
 func looksLikeSpecularMicroscopyText(
@@ -446,7 +418,7 @@ func Extract(executionContext context.Context, data []byte) (Result, error) {
 		if words, ocrError := document.OCRWords(executionContext, fullImage.Bytes(), 11); ocrError == nil {
 			rows := ocr.GroupRows(words, 12)
 			for _, row := range rows {
-				if examDateTime = examdate.FromOCR(ocr.RowText(row)); examDateTime != "" {
+				if examDateTime, _ = examdate.Parse(ocr.RowText(row), examdate.DMY); examDateTime != "" {
 					break
 				}
 			}
@@ -517,8 +489,6 @@ func Extract(executionContext context.Context, data []byte) (Result, error) {
 			index,
 			sourceImage.Bounds(),
 			panel,
-			panelOCR.Processed,
-			panelOCR.TSV,
 			panelText,
 			laterality,
 		)
@@ -542,15 +512,11 @@ func Extract(executionContext context.Context, data []byte) (Result, error) {
 	return Result{Exam: exam, Evidence: evidence, ExamDateTime: examDateTime}, nil
 }
 
-func specularOCRDebugEnabled() bool {
-	return os.Getenv("REFRATIA_OCR_DEBUG") == "1"
-}
-
 // debugSpecularPanel prints geometry and the parse outcome only. The raw OCR
 // text and the crop are never printed or saved: the panel header carries the
 // patient's name and id.
-func debugSpecularPanel(index int, original image.Rectangle, panel panelRect, _ []byte, _, lines, laterality string) {
-	if !specularOCRDebugEnabled() {
+func debugSpecularPanel(index int, original image.Rectangle, panel panelRect, lines, laterality string) {
+	if !ocr.Debug() {
 		return
 	}
 	panelName := []string{"R", "L"}[index]
@@ -563,54 +529,6 @@ func debugSpecularPanel(index int, original image.Rectangle, panel panelRect, _ 
 	}
 	fmt.Fprintf(os.Stderr, "specular panel=%s original=%dx%d roi=%d,%d,%d,%d laterality=%s reason=%q\n",
 		panelName, original.Dx(), original.Dy(), panel.x, panel.y, panel.x+panel.w, panel.y+panel.h, laterality, reason)
-}
-
-func redactDebugTSV(tsv string) string {
-	rows := strings.Split(tsv, "\n")
-	for index, row := range rows {
-		fields := strings.Split(row, "\t")
-		if len(fields) < 12 || fields[0] != "5" {
-			continue
-		}
-		top, err := strconv.Atoi(fields[7])
-		if err == nil && top < 60 {
-			fields[11] = "[REDACTED_HEADER]"
-			rows[index] = strings.Join(fields, "\t")
-		}
-	}
-	return strings.Join(rows, "\n")
-}
-
-func redactDebugLines(lines string) string {
-	kept := make([]string, 0)
-	for _, line := range strings.Split(lines, "\n") {
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "name") || strings.Contains(lower, " no ") || strings.HasPrefix(lower, "id ") {
-			kept = append(kept, "[REDACTED_HEADER]")
-			continue
-		}
-		kept = append(kept, line)
-	}
-	return strings.Join(kept, "\n")
-}
-
-func relevantOCRTokens(text string) string {
-	tokens := make([]string, 0)
-	for _, token := range strings.Fields(text) {
-		lower := strings.ToLower(token)
-		if strings.Contains(lower, "cell") || strings.Contains(lower, "dens") || strings.Contains(lower, "cd") || strings.Contains(lower, "mm") {
-			tokens = append(tokens, token)
-		}
-	}
-	return strings.Join(tokens, " ")
-}
-
-func densityDebugValue(text string) string {
-	value, _, _, ok := parseCellDensityDetailed(text)
-	if !ok {
-		return "<missing>"
-	}
-	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
 type panelRect struct{ x, y, w, h int }

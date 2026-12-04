@@ -4,22 +4,30 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"refratia/backend/src/features/fileIdentification/extractionfields"
 )
 
-const fieldHintsKey = "_field_hints"
+// writeFile applies one file's writes to analysis, then validates in place the
+// exam eyes they changed: invalid values are removed and each field gets its
+// C4 diagnostic, enriched by the extractor's hints. Every extractor writes
+// through it, so nothing unvalidated is emitted or checkpointed.
+func writeFile(analysis map[string]any, file UploadedFile, write func(fieldHints) error) error {
+	before := snapshotEyes(analysis)
+	hints := fieldHints{}
+	errorValue := write(hints)
+	validateTouchedEyes(analysis, file, before, hints)
+	return errorValue
+}
 
-// setFieldHints stores extractor hints until validateTouchedEyes merges them
-// into the file's diagnostics (and removes them from the analysis).
-func setFieldHints(analysis map[string]any, examKey, eye string, hints []extractionfields.Hint) {
-	store, _ := analysis[fieldHintsKey].(map[string]extractionfields.Hint)
-	if store == nil {
-		store = map[string]extractionfields.Hint{}
-		analysis[fieldHintsKey] = store
-	}
-	for _, hint := range hints {
-		store[examKey+"|"+eye+"|"+hint.Spec] = hint
+// fieldHints is what the extractor knows about how it read each field, by
+// exam|eye|field.
+type fieldHints map[string]extractionfields.Hint
+
+func (hints fieldHints) add(examKey, eye string, list []extractionfields.Hint) {
+	for _, hint := range list {
+		hints[examKey+"|"+eye+"|"+hint.Spec] = hint
 	}
 }
 
@@ -39,29 +47,18 @@ func snapshotEyes(analysis map[string]any) map[string]string {
 	return out
 }
 
-// validateTouchedEyes validates, in place, the exam eyes this file added or
-// changed since `before`, and appends the C4 diagnostics to
-// analysis["extraction_diagnostics"]. It must run before the file's result is
-// emitted or checkpointed, so invalid values never leave the extractor.
-func validateTouchedEyes(analysis map[string]any, file UploadedFile, before map[string]string) {
+func validateTouchedEyes(analysis map[string]any, file UploadedFile, before map[string]string, hints fieldHints) {
 	after := snapshotEyes(analysis)
 	touched := map[string][]string{}
 	for eyeKey, fingerprint := range after {
 		if before[eyeKey] == fingerprint {
 			continue
 		}
-		var key, eye string
-		for index := len(eyeKey) - 1; index >= 0; index-- {
-			if eyeKey[index] == '/' {
-				key, eye = eyeKey[:index], eyeKey[index+1:]
-				break
-			}
-		}
+		separator := strings.LastIndex(eyeKey, "/")
+		key, eye := eyeKey[:separator], eyeKey[separator+1:]
 		touched[key] = append(touched[key], eye)
 	}
 	exams, _ := analysis["exams"].(map[string]any)
-	hints, _ := analysis[fieldHintsKey].(map[string]extractionfields.Hint)
-	delete(analysis, fieldHintsKey)
 	diagnostics, _ := analysis["extraction_diagnostics"].([]any)
 	keys := make([]string, 0, len(touched))
 	for examKey := range touched {

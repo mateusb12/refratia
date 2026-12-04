@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -17,38 +16,45 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gorm.io/gorm"
 
+	"refratia/backend/src/features/intake/progressTracking"
 	"refratia/backend/src/features/persistence/cases"
 	"refratia/backend/src/features/persistence/exams"
+	patientfeature "refratia/backend/src/features/persistence/patient"
 	"refratia/backend/src/features/persistence/reconcile"
+	"refratia/backend/src/shared/caselayout"
 	"refratia/backend/src/shared/database"
 	"refratia/backend/src/shared/fileStorage"
+	"refratia/backend/src/shared/testenv"
 )
 
 // testHandler is the intake handler wired to the test database by integrationSetup.
 var testHandler Handler
 
 // Integration tests against testinfra (Postgres refratia_test + Garage
-// refratia-test). Skipped unless REFRATIA_NO_DOTENV is set, so they can never
-// run against the developer .env (which points at production).
-func integrationSetup(t *testing.T) (context.Context, fileStorage.Repository, string) {
+// refratia-test); testenv.RequireIsolated keeps them off the production .env.
+func integrationSetup(t *testing.T) (context.Context, *fileStorage.Repository, string) {
 	t.Helper()
-	if os.Getenv("REFRATIA_NO_DOTENV") == "" || !strings.HasSuffix(os.Getenv("BUCKET_NAME"), "-test") {
-		t.Skip("integration test: source backend/testinfra/test.env first")
-	}
+	testenv.RequireIsolated(t)
 	executionContext := context.Background()
-	openedDatabase, errorValue := database.Open(executionContext)
+	openedDatabase, errorValue := database.Open(executionContext, database.ConfigFromEnv())
 	if errorValue != nil {
 		t.Fatal(errorValue)
 	}
-	if errorValue := openedDatabase.Migrate(); errorValue != nil {
-		t.Fatal(errorValue)
+	for _, migrate := range []func(*gorm.DB) error{patientfeature.Migrate, exams.Migrate, progressTracking.Migrate} {
+		if errorValue := migrate(openedDatabase.Gorm); errorValue != nil {
+			t.Fatal(errorValue)
+		}
 	}
-	testHandler = Handler{Database: openedDatabase.Gorm}
-	client, errorValue := fileStorage.New(executionContext)
+	storageConfig, errorValue := fileStorage.ConfigFromEnv()
 	if errorValue != nil {
 		t.Fatal(errorValue)
 	}
-	return executionContext, client, os.Getenv("BUCKET_NAME")
+	client, errorValue := fileStorage.New(executionContext, storageConfig)
+	if errorValue != nil {
+		t.Fatal(errorValue)
+	}
+	testHandler = Handler{Database: openedDatabase.Gorm, Storage: client}
+	return executionContext, client, client.Bucket
 }
 
 type draftDoc struct {
@@ -62,20 +68,20 @@ var testDocs = []draftDoc{
 }
 
 // putDraft stores a draft exactly like analyze does and returns its intakeId.
-func putDraft(t *testing.T, executionContext context.Context, client fileStorage.Repository, bucket, name, birth string, docs []draftDoc) string {
+func putDraft(t *testing.T, executionContext context.Context, client *fileStorage.Repository, bucket, name, birth string, docs []draftDoc) string {
 	t.Helper()
 	id := fmt.Sprintf("intake-%s-%08x", time.Now().UTC().Format("20060102T150405Z"), time.Now().UnixNano()&0xffffffff)
 	files := []FileMetadata{}
 	sources := []any{}
 	for index, doc := range docs {
-		key := fileStorage.DraftsPrefix + id + "/" + doc.filename
+		key := caselayout.DraftsPrefix + id + "/" + doc.filename
 		data := []byte(fmt.Sprintf("%s-%s-%d", id, doc.filename, index))
 		if _, errorValue := client.PutObject(executionContext, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(data), ContentType: aws.String("application/pdf")}); errorValue != nil {
 			t.Fatal(errorValue)
 		}
 		sha := fmt.Sprintf("%064x", index+1) + id
 		sha = sha[len(sha)-64:]
-		files = append(files, FileMetadata{Filename: doc.filename, OriginalFilename: doc.filename, ContentType: "application/pdf", Size: int64(len(data)), SHA256: sha, ExamType: doc.label, Eye: doc.eye, Key: key})
+		files = append(files, FileMetadata{Filename: doc.filename, ContentType: "application/pdf", Size: int64(len(data)), SHA256: sha, ExamType: doc.label, Eye: doc.eye, Key: key})
 		sources = append(sources, map[string]any{"path": doc.filename, "sha256": sha, "exam": exams.TypeKey(doc.label), "eye": doc.eye})
 	}
 	analysis := map[string]any{
@@ -85,7 +91,7 @@ func putDraft(t *testing.T, executionContext context.Context, client fileStorage
 		"exams":                  map[string]any{},
 	}
 	raw, _ := json.Marshal(storedIntake{CreatedAt: time.Now().UTC(), Files: files, Analysis: analysis})
-	if _, errorValue := client.PutObject(executionContext, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(fileStorage.DraftsPrefix + id + "/intake.json"), Body: bytes.NewReader(raw)}); errorValue != nil {
+	if _, errorValue := client.PutObject(executionContext, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(caselayout.DraftsPrefix + id + "/intake.json"), Body: bytes.NewReader(raw)}); errorValue != nil {
 		t.Fatal(errorValue)
 	}
 	return id
@@ -93,15 +99,10 @@ func putDraft(t *testing.T, executionContext context.Context, client fileStorage
 
 func confirm(t *testing.T, id string) (int, map[string]any) {
 	t.Helper()
-	body, _ := json.Marshal(map[string]string{"intakeId": id})
-	rec := httptest.NewRecorder()
-	testHandler.ConfirmIntake(rec, httptest.NewRequest(http.MethodPost, "/api/intakes/confirm", bytes.NewReader(body)))
-	var out map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	return rec.Code, out
+	return confirmWith(t, id, nil)
 }
 
-func countKeys(t *testing.T, executionContext context.Context, client fileStorage.Repository, bucket, prefix string) int {
+func countKeys(t *testing.T, executionContext context.Context, client *fileStorage.Repository, bucket, prefix string) int {
 	t.Helper()
 	listed, errorValue := client.ListObjectsV2(executionContext, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix)})
 	if errorValue != nil {
@@ -110,17 +111,17 @@ func countKeys(t *testing.T, executionContext context.Context, client fileStorag
 	return len(listed.Contents)
 }
 
-func cleanupCase(t *testing.T, executionContext context.Context, client fileStorage.Repository, bucket, caseID string) {
+func cleanupCase(t *testing.T, executionContext context.Context, client *fileStorage.Repository, bucket, caseID string) {
 	t.Cleanup(func() {
-		listed, _ := client.ListObjectsV2(executionContext, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(fileStorage.CasesPrefix + caseID + "/")})
+		listed, _ := client.ListObjectsV2(executionContext, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(caselayout.CasesPrefix + caseID + "/")})
 		for _, object := range listed.Contents {
 			_, _ = client.DeleteObject(executionContext, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: object.Key})
 		}
 		_ = testHandler.Database.Transaction(func(transaction *gorm.DB) error {
-			if deleteError := transaction.Where("case_id = ?", caseID).Delete(&database.Exam{}).Error; deleteError != nil {
+			if deleteError := transaction.Where("case_id = ?", caseID).Delete(&exams.Exam{}).Error; deleteError != nil {
 				return deleteError
 			}
-			return transaction.Where("case_id = ?", caseID).Delete(&database.Patient{}).Error
+			return transaction.Where("case_id = ?", caseID).Delete(&patientfeature.Patient{}).Error
 		})
 	})
 }
@@ -146,7 +147,7 @@ func TestConfirmWritesOneRowPerDocumentAndEyeAndIsIdempotent(t *testing.T) {
 	caseID := first["caseId"].(string)
 	cleanupCase(t, executionContext, client, bucket, caseID)
 
-	var rows []database.Exam
+	var rows []exams.Exam
 	testHandler.Database.Where("case_id = ?", caseID).Find(&rows)
 	if len(rows) != 4 { // EyeSuite AO -> OD+OS, Pentacam OD, Pentacam OS
 		t.Fatalf("want 4 rows, got %d", len(rows))
@@ -156,7 +157,7 @@ func TestConfirmWritesOneRowPerDocumentAndEyeAndIsIdempotent(t *testing.T) {
 			t.Fatalf("incomplete row: %+v", row)
 		}
 	}
-	var patient database.Patient
+	var patient patientfeature.Patient
 	testHandler.Database.Where("case_id = ?", caseID).First(&patient)
 	if patient.ID == 0 || patient.CaseID != caseID {
 		t.Fatalf("patient not linked to case: %+v", patient)
@@ -167,7 +168,7 @@ func TestConfirmWritesOneRowPerDocumentAndEyeAndIsIdempotent(t *testing.T) {
 		t.Fatalf("confirm #2 must replay the receipt: %d %v", status, second)
 	}
 	var count int64
-	testHandler.Database.Model(&database.Exam{}).Where("case_id = ?", caseID).Count(&count)
+	testHandler.Database.Model(&exams.Exam{}).Where("case_id = ?", caseID).Count(&count)
 	if count != 4 {
 		t.Fatalf("retry changed rows: %d", count)
 	}
@@ -178,7 +179,7 @@ func TestConfirmWritesOneRowPerDocumentAndEyeAndIsIdempotent(t *testing.T) {
 	if status != 200 || third["action"] != "updated" || third["caseId"] != caseID {
 		t.Fatalf("second intake: %d %v", status, third)
 	}
-	testHandler.Database.Model(&database.Patient{}).Where("case_id = ?", caseID).Count(&count)
+	testHandler.Database.Model(&patientfeature.Patient{}).Where("case_id = ?", caseID).Count(&count)
 	if count != 1 {
 		t.Fatalf("one patient row expected, got %d", count)
 	}
@@ -192,10 +193,10 @@ func TestConfirmRejectsUnresolvedIdentityBeforeAnyGarageWrite(t *testing.T) {
 		t.Fatalf("want 422, got %d", status)
 	}
 	caseID := "case-" + strings.TrimPrefix(id, "intake-")
-	if objectCount := countKeys(t, executionContext, client, bucket, fileStorage.CasesPrefix+caseID+"/"); objectCount != 0 {
+	if objectCount := countKeys(t, executionContext, client, bucket, caselayout.CasesPrefix+caseID+"/"); objectCount != 0 {
 		t.Fatalf("422 must leave no case objects, found %d", objectCount)
 	}
-	if objectCount := countKeys(t, executionContext, client, bucket, cases.ConfirmationKey(id)); objectCount != 0 {
+	if objectCount := countKeys(t, executionContext, client, bucket, caselayout.ConfirmationKey(id)); objectCount != 0 {
 		t.Fatal("422 must leave no receipt")
 	}
 }
@@ -230,7 +231,7 @@ func TestConcurrentConfirmsOfSamePatientShareOneCase(t *testing.T) {
 	}
 	cleanupCase(t, executionContext, client, bucket, cases[0])
 	var count int64
-	testHandler.Database.Model(&database.Exam{}).Where("case_id = ?", cases[0]).Count(&count)
+	testHandler.Database.Model(&exams.Exam{}).Where("case_id = ?", cases[0]).Count(&count)
 	if count != 4 {
 		t.Fatalf("want 4 rows (AO=2 + OD + OS), got %d", count)
 	}
@@ -245,25 +246,23 @@ func TestDeleteCaseRemovesSQLRows(t *testing.T) {
 	caseID := out["caseId"].(string)
 	cleanupCase(t, executionContext, client, bucket, caseID)
 
-	t.Setenv("CASE_DELETE_TOKEN", "t")
 	request := httptest.NewRequest(http.MethodDelete, "/api/cases/"+caseID, nil)
 	request.Header.Set("Authorization", "Bearer t")
 	rec := httptest.NewRecorder()
-	cases.Handler{Database: testHandler.Database}.ServeCase(rec, request)
+	cases.Handler{Database: testHandler.Database, Storage: testHandler.Storage, WriteToken: "t"}.ServeCase(rec, request)
 	if rec.Code != 200 {
 		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
 	}
-	var exams, patients int64
-	testHandler.Database.Model(&database.Exam{}).Where("case_id = ?", caseID).Count(&exams)
-	testHandler.Database.Model(&database.Patient{}).Where("case_id = ?", caseID).Count(&patients)
-	if exams != 0 || patients != 0 {
-		t.Fatalf("orphans left: exams=%d patients=%d", exams, patients)
+	var examRows, patients int64
+	testHandler.Database.Model(&exams.Exam{}).Where("case_id = ?", caseID).Count(&examRows)
+	testHandler.Database.Model(&patientfeature.Patient{}).Where("case_id = ?", caseID).Count(&patients)
+	if examRows != 0 || patients != 0 {
+		t.Fatalf("orphans left: exams=%d patients=%d", examRows, patients)
 	}
 }
 
 func TestSavedExamConfirmIdentityFailureIs422AndRevertsObject(t *testing.T) {
 	executionContext, client, bucket := integrationSetup(t)
-	t.Setenv("CASE_DELETE_TOKEN", "t")
 	caseID := "case-" + time.Now().UTC().Format("20060102T150405Z") + "-deadbeef"
 	cleanupCase(t, executionContext, client, bucket, caseID)
 	put := func(key, body string) {
@@ -271,15 +270,15 @@ func TestSavedExamConfirmIdentityFailureIs422AndRevertsObject(t *testing.T) {
 			t.Fatal(errorValue)
 		}
 	}
-	put(fileStorage.CasesPrefix+caseID+"/paciente_compilado.json", `{"patient":{"full_name":"SEM NASCIMENTO"},"source_files":[]}`)
-	objectKey := fileStorage.CasesPrefix + caseID + "/1-extra.pdf"
+	put(caselayout.MarkerKey(caseID), `{"patient":{"full_name":"SEM NASCIMENTO"},"source_files":[]}`)
+	objectKey := caselayout.CasesPrefix + caseID + "/1-extra.pdf"
 	put(objectKey, "pdf")
 
 	body, _ := json.Marshal(map[string]any{"caseId": caseID, "path": objectKey, "filename": "extra.pdf", "contentType": "application/pdf", "size": 3})
 	request := httptest.NewRequest(http.MethodPost, "/api/exams/confirm", bytes.NewReader(body))
 	request.Header.Set("Authorization", "Bearer t")
 	rec := httptest.NewRecorder()
-	exams.Handler{Database: testHandler.Database}.ServeConfirm(rec, request)
+	exams.Handler{Database: testHandler.Database, Storage: testHandler.Storage, WriteToken: "t"}.ServeConfirm(rec, request)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("want 422, got %d %s", rec.Code, rec.Body.String())
 	}
@@ -307,7 +306,7 @@ func TestNameTypoVariantRequiresIdentityDecision(t *testing.T) {
 	// Fixed names (deterministic): the typo changes the sorted token order.
 	typo, clean := "ANA JZ BRAGA", "ANA Z BRAGA"
 	// Fixed identity: clear debris of earlier runs (test DB only).
-	testHandler.Database.Where("birth_date = ?", "1973-07-08").Delete(&database.Patient{})
+	testHandler.Database.Where("birth_date = ?", "1973-07-08").Delete(&patientfeature.Patient{})
 	status, first := confirm(t, putDraft(t, executionContext, client, bucket, typo, "1973-07-08", testDocs[:1]))
 	if status != 200 {
 		t.Fatalf("seed: %d %v", status, first)
@@ -323,11 +322,11 @@ func TestNameTypoVariantRequiresIdentityDecision(t *testing.T) {
 		t.Fatalf("want 409 with candidate, got %d %v", status, out)
 	}
 	newCase := "case-" + strings.TrimPrefix(id, "intake-")
-	if objectCount := countKeys(t, executionContext, client, bucket, fileStorage.CasesPrefix+newCase+"/"); objectCount != 0 {
+	if objectCount := countKeys(t, executionContext, client, bucket, caselayout.CasesPrefix+newCase+"/"); objectCount != 0 {
 		t.Fatalf("409 must write no objects, found %d", objectCount)
 	}
 	var patients int64
-	testHandler.Database.Model(&database.Patient{}).Where("birth_date = ?", "1973-07-08").Count(&patients)
+	testHandler.Database.Model(&patientfeature.Patient{}).Where("birth_date = ?", "1973-07-08").Count(&patients)
 	if patients != 1 {
 		t.Fatalf("409 must write no rows, patients=%d", patients)
 	}
@@ -337,7 +336,7 @@ func TestNameTypoVariantRequiresIdentityDecision(t *testing.T) {
 	if status != 200 || out["caseId"] != caseID || out["action"] != "updated" {
 		t.Fatalf("existing: %d %v", status, out)
 	}
-	testHandler.Database.Model(&database.Patient{}).Where("birth_date = ?", "1973-07-08").Count(&patients)
+	testHandler.Database.Model(&patientfeature.Patient{}).Where("birth_date = ?", "1973-07-08").Count(&patients)
 	if patients != 1 {
 		t.Fatalf("want 1 patient after merge, got %d", patients)
 	}
@@ -349,7 +348,7 @@ func TestNameTypoVariantRequiresIdentityDecision(t *testing.T) {
 		t.Fatalf("new: %d %v", status, out)
 	}
 	cleanupCase(t, executionContext, client, bucket, out["caseId"].(string))
-	testHandler.Database.Model(&database.Patient{}).Where("birth_date = ?", "1973-07-08").Count(&patients)
+	testHandler.Database.Model(&patientfeature.Patient{}).Where("birth_date = ?", "1973-07-08").Count(&patients)
 	if patients != 2 {
 		t.Fatalf("want 2 patients after explicit new, got %d", patients)
 	}
@@ -363,35 +362,46 @@ func TestConfirmSurvivesSQLFailureAfterGarageWrites(t *testing.T) {
 	caseID := "case-" + strings.TrimPrefix(id, "intake-")
 	cleanupCase(t, executionContext, client, bucket, caseID)
 
-	testHandler.afterGarageWrites = func() error { return fmt.Errorf("injected sql failure") }
+	// The exams rows are the last SQL write of the commit, after the Garage writes.
+	failExamRows := func(transaction *gorm.DB) {
+		if transaction.Statement.Table == "exams" {
+			_ = transaction.AddError(fmt.Errorf("injected sql failure"))
+		}
+	}
+	if errorValue := testHandler.Database.Callback().Create().Before("gorm:create").Register("test:fail_exam_rows", failExamRows); errorValue != nil {
+		t.Fatal(errorValue)
+	}
 	status, out := confirm(t, id)
-	testHandler.afterGarageWrites = nil
+	if errorValue := testHandler.Database.Callback().Create().Remove("test:fail_exam_rows"); errorValue != nil {
+		t.Fatal(errorValue)
+	}
 	if status < 500 {
 		t.Fatalf("want 5xx, got %d %v", status, out)
 	}
 	// (1) no receipt, (3) draft kept.
-	if objectCount := countKeys(t, executionContext, client, bucket, cases.ConfirmationKey(id)); objectCount != 0 {
+	if objectCount := countKeys(t, executionContext, client, bucket, caselayout.ConfirmationKey(id)); objectCount != 0 {
 		t.Fatal("failed confirm must leave no receipt")
 	}
-	if objectCount := countKeys(t, executionContext, client, bucket, fileStorage.DraftsPrefix+id+"/"); objectCount != len(testDocs)+1 {
+	if objectCount := countKeys(t, executionContext, client, bucket, caselayout.DraftsPrefix+id+"/"); objectCount != len(testDocs)+1 {
 		t.Fatalf("draft must be kept for retry, found %d objects", objectCount)
 	}
 	// (2) nothing committed.
-	var patients, exams int64
-	testHandler.Database.Model(&database.Patient{}).Where("birth_date = ?", birth).Count(&patients)
-	testHandler.Database.Model(&database.Exam{}).Where("case_id = ?", caseID).Count(&exams)
-	if patients != 0 || exams != 0 {
-		t.Fatalf("rolled back: patients=%d exams=%d", patients, exams)
+	var patients, examRows int64
+	testHandler.Database.Model(&patientfeature.Patient{}).Where("birth_date = ?", birth).Count(&patients)
+	testHandler.Database.Model(&exams.Exam{}).Where("case_id = ?", caseID).Count(&examRows)
+	if patients != 0 || examRows != 0 {
+		t.Fatalf("rolled back: patients=%d exams=%d", patients, examRows)
 	}
-	// Garage objects of the failed attempt exist (garbage until the retry).
-	garbage := countKeys(t, executionContext, client, bucket, fileStorage.CasesPrefix+caseID+"/")
-	if garbage != len(testDocs)+1 {
-		t.Fatalf("expected %d orphan objects, got %d", len(testDocs)+1, garbage)
+	// The copied documents of the failed attempt exist (garbage until the
+	// retry); the marker is written only after the SQL writes, so there is none.
+	garbage := countKeys(t, executionContext, client, bucket, caselayout.CasesPrefix+caseID+"/")
+	if garbage != len(testDocs) {
+		t.Fatalf("expected %d orphan objects and no marker, got %d objects", len(testDocs), garbage)
 	}
 
 	// (4a) reconcile lists the failed attempt's case as garbage.
-	if !reconcileLists(t, executionContext, client, bucket, "garage-case-without-sql", caseID) {
-		t.Fatal("reconcile must list the failed attempt's case as garage-case-without-sql")
+	if !reconcileLists(t, executionContext, client, bucket, "case-without-marker", caseID) {
+		t.Fatal("reconcile must list the failed attempt's case as case-without-marker")
 	}
 
 	// (4) retry converges; (5) the same keys are reused, no duplicates.
@@ -402,25 +412,62 @@ func TestConfirmSurvivesSQLFailureAfterGarageWrites(t *testing.T) {
 	if out["caseId"] != caseID {
 		t.Fatalf("retry must reuse the case of the failed attempt: %v", out)
 	}
-	testHandler.Database.Model(&database.Patient{}).Where("birth_date = ?", birth).Count(&patients)
-	testHandler.Database.Model(&database.Exam{}).Where("case_id = ?", caseID).Count(&exams)
-	if patients != 1 || exams != 4 {
-		t.Fatalf("converged state: patients=%d exams=%d (want 1, 4)", patients, exams)
+	testHandler.Database.Model(&patientfeature.Patient{}).Where("birth_date = ?", birth).Count(&patients)
+	testHandler.Database.Model(&exams.Exam{}).Where("case_id = ?", caseID).Count(&examRows)
+	if patients != 1 || examRows != 4 {
+		t.Fatalf("converged state: patients=%d exams=%d (want 1, 4)", patients, examRows)
 	}
-	if objectCount := countKeys(t, executionContext, client, bucket, fileStorage.CasesPrefix+caseID+"/"); objectCount != garbage {
-		t.Fatalf("retry changed object count: %d -> %d", garbage, objectCount)
+	if objectCount := countKeys(t, executionContext, client, bucket, caselayout.CasesPrefix+caseID+"/"); objectCount != garbage+1 {
+		t.Fatalf("retry must reuse the copies and add only the marker: %d -> %d", garbage, objectCount)
 	}
-	if objectCount := countKeys(t, executionContext, client, bucket, fileStorage.DraftsPrefix+id+"/"); objectCount != 0 {
+	if objectCount := countKeys(t, executionContext, client, bucket, caselayout.DraftsPrefix+id+"/"); objectCount != 0 {
 		t.Fatalf("draft must be consumed after success, found %d", objectCount)
 	}
-	if reconcileLists(t, executionContext, client, bucket, "garage-case-without-sql", caseID) {
+	if reconcileLists(t, executionContext, client, bucket, "case-without-marker", caseID) || reconcileLists(t, executionContext, client, bucket, "garage-case-without-sql", caseID) {
 		t.Fatal("after the retry reconcile must no longer list the case")
 	}
 }
 
-func reconcileLists(t *testing.T, executionContext context.Context, client fileStorage.Repository, bucket, kind, caseID string) bool {
+// A failed confirm into an existing case leaves its marker byte for byte.
+func TestFailedConfirmKeepsTheExistingMarker(t *testing.T) {
+	executionContext, client, bucket := integrationSetup(t)
+	name, birth := uniqueName(), "1975-10-11"
+	status, out := confirm(t, putDraft(t, executionContext, client, bucket, name, birth, testDocs[:1]))
+	if status != http.StatusOK {
+		t.Fatalf("first confirm: %d %v", status, out)
+	}
+	caseID := out["caseId"].(string)
+	cleanupCase(t, executionContext, client, bucket, caseID)
+	t.Cleanup(func() { testHandler.Database.Where("birth_date = ?", birth).Delete(&patientfeature.Patient{}) })
+	before, err := client.ReadBytes(executionContext, caselayout.MarkerKey(caseID), caselayout.MaxAnalysisSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	failExamRows := func(transaction *gorm.DB) {
+		if transaction.Statement.Table == "exams" {
+			_ = transaction.AddError(fmt.Errorf("injected sql failure"))
+		}
+	}
+	if err := testHandler.Database.Callback().Create().Before("gorm:create").Register("test:fail_exam_rows_existing", failExamRows); err != nil {
+		t.Fatal(err)
+	}
+	status, out = confirm(t, putDraft(t, executionContext, client, bucket, name, birth, testDocs[1:]))
+	if err := testHandler.Database.Callback().Create().Remove("test:fail_exam_rows_existing"); err != nil {
+		t.Fatal(err)
+	}
+	if status < 500 {
+		t.Fatalf("want 5xx, got %d %v", status, out)
+	}
+	after, err := client.ReadBytes(executionContext, caselayout.MarkerKey(caseID), caselayout.MaxAnalysisSize)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("marker changed by a failed confirm (err %v)", err)
+	}
+}
+
+func reconcileLists(t *testing.T, executionContext context.Context, client *fileStorage.Repository, bucket, kind, caseID string) bool {
 	t.Helper()
-	findings, errorValue := reconcile.Run(executionContext, testHandler.Database, client, bucket)
+	findings, errorValue := reconcile.Run(executionContext, testHandler.Database, client)
 	if errorValue != nil {
 		t.Fatal(errorValue)
 	}
@@ -430,4 +477,30 @@ func reconcileLists(t *testing.T, executionContext context.Context, client fileS
 		}
 	}
 	return false
+}
+
+// The preview warns on every same-birth patient; the commit asks for a
+// decision only for similar names without an exact row (patient.Candidates).
+func TestIdentityCandidatesServeBothRules(t *testing.T) {
+	integrationSetup(t)
+	const birth = "1961-02-03"
+	db := testHandler.Database
+	db.Where("birth_date = ?", birth).Delete(&patientfeature.Patient{})
+	t.Cleanup(func() { db.Where("birth_date = ?", birth).Delete(&patientfeature.Patient{}) })
+	for _, row := range []patientfeature.Patient{
+		{IdentityKey: "cand-typo-" + birth, FullName: "ANA JZ BRAGA", BirthDate: birth},
+		{IdentityKey: "cand-other-" + birth, FullName: "CARLOS ANDRADE LIMA", BirthDate: birth},
+	} {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := patientfeature.Candidates(db, "cand-new-"+birth, birth, "ANA Z BRAGA")
+	if err != nil || got.Exact || len(got.SameBirth) != 2 || len(got.SimilarName) != 1 || got.SimilarName[0].FullName != "ANA JZ BRAGA" {
+		t.Fatalf("new identity: %+v %v", got, err)
+	}
+	got, err = patientfeature.Candidates(db, "cand-typo-"+birth, birth, "ANA JZ BRAGA")
+	if err != nil || !got.Exact || len(got.SameBirth) != 1 || len(got.SimilarName) != 0 {
+		t.Fatalf("existing identity: %+v %v", got, err)
+	}
 }

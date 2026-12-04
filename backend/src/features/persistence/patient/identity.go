@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"refratia/backend/src/shared/examdate"
 )
 
 func Identity(analysis map[string]any) (string, bool) {
@@ -35,12 +37,13 @@ func plausibleName(name string) bool {
 	if len(tokens) < 2 {
 		return false
 	}
-	for _, r := range name {
-		if !unicode.IsLetter(r) && !strings.ContainsRune(" .,'-", r) {
-			return false
-		}
-	}
-	return true
+	return strings.IndexFunc(name, notNameRune) < 0
+}
+
+// notNameRune: a name holds letters and . , ' - and spaces; anything else is
+// OCR noise.
+func notNameRune(r rune) bool {
+	return !unicode.IsLetter(r) && !strings.ContainsRune(" .,'-", r)
 }
 
 // ResolveName picks the identity name. patient.full_name wins when plausible;
@@ -120,9 +123,9 @@ func ResolveBirthDate(analysis map[string]any) (date string, inverted bool, ok b
 				canonical string
 				valid     bool
 			)
-			if declared, _ := entry["date_order"].(string); declared == "MDY" || declared == "DMY" || declared == "DMONY" {
+			if declared, _ := entry["date_order"].(string); declared == examdate.MDY || declared == examdate.DMY || declared == examdate.DMONY {
 				// Ordem declarada pelo extrator (conhecimento do aparelho): estrita.
-				order, reference = declared, declared == "MDY"
+				order, reference = declared, declared == examdate.MDY
 				canonical, valid = canonicalizeDeclaredDate(raw, order)
 			} else {
 				order, reference = documentDateOrder(timestamp)
@@ -206,13 +209,13 @@ func documentDateOrder(timestamp string) (order string, reference bool) {
 		return "", false
 	}
 	if _, err := time.Parse("2006-01-02", strings.Fields(timestamp)[0]); err == nil {
-		return "DMY", false
+		return examdate.DMY, false
 	}
 	if hint := inferSlashDateOrder(timestamp); hint != "" {
 		return hint, true
 	}
 	if strings.Contains(timestamp, "/") {
-		return "MDY", true
+		return examdate.MDY, true
 	}
 	return "", false
 }
@@ -246,9 +249,7 @@ func IdentityWarnings(analysis map[string]any) []Warning {
 	}
 	patient, _ := analysis["patient"].(map[string]any)
 	fullName, _ := patient["full_name"].(string)
-	if strings.IndexFunc(fullName, func(r rune) bool {
-		return !unicode.IsLetter(r) && !strings.ContainsRune(" .,'-", r)
-	}) >= 0 {
+	if strings.IndexFunc(fullName, notNameRune) >= 0 {
 		warnings = append(warnings, Warning{
 			"code":   "nome_suspeito",
 			"name":   fullName,
@@ -326,9 +327,9 @@ func inferSlashDateOrder(value string) string {
 
 	switch {
 	case first > 12 && second <= 12:
-		return "DMY"
+		return examdate.DMY
 	case second > 12 && first <= 12:
-		return "MDY"
+		return examdate.MDY
 	default:
 		return ""
 	}
@@ -358,7 +359,7 @@ func canonicalizeDeclaredDate(value, order string) (string, bool) {
 	}
 	day, month := first, 0
 	switch order {
-	case "DMONY":
+	case examdate.DMONY:
 		m, ok := monthNames[strings.ToUpper(strings.TrimSpace(parts[1]))]
 		if !ok {
 			if _, err := fmt.Sscanf(parts[1], "%d", &second); err != nil {
@@ -367,12 +368,12 @@ func canonicalizeDeclaredDate(value, order string) (string, bool) {
 			m = second
 		}
 		month = m
-	case "DMY":
+	case examdate.DMY:
 		if _, err := fmt.Sscanf(parts[1], "%d", &second); err != nil {
 			return "", false
 		}
 		month = second
-	case "MDY":
+	case examdate.MDY:
 		if _, err := fmt.Sscanf(parts[1], "%d", &second); err != nil {
 			return "", false
 		}
@@ -416,11 +417,11 @@ func canonicalizeDocumentDate(value, order string) (string, bool) {
 		month = first
 		day = second
 
-	case order == "DMY":
+	case order == examdate.DMY:
 		day = first
 		month = second
 
-	case order == "MDY":
+	case order == examdate.MDY:
 		month = first
 		day = second
 

@@ -39,25 +39,24 @@ type Config struct {
 	ExplicitName string
 }
 
-// ConfigFromEnv loads the same environment contract used by wallet-analysis.
+// ConfigFromEnv reads the same environment contract used by wallet-analysis.
 func ConfigFromEnv() Config {
-	loadDotEnv()
 	return Config{
 		URL:           os.Getenv("DATABASE_URL"),
 		Host:          os.Getenv("POSTGRES_HOST"),
 		Port:          envInt("POSTGRES_PORT", defaultPort),
 		User:          os.Getenv("POSTGRES_USER"),
 		Password:      os.Getenv("POSTGRES_PASSWORD"),
-		Name:          envOrDefault("POSTGRES_DB", defaultDatabase),
-		SSLMode:       envOrDefault("POSTGRES_SSLMODE", "disable"),
-		AdminDatabase: envOrDefault("POSTGRES_ADMIN_DB", defaultAdminDatabase),
-		ExplicitName:  os.Getenv("POSTGRES_DB"),
+		Name:          EnvOr("POSTGRES_DB", defaultDatabase),
+		SSLMode:       EnvOr("POSTGRES_SSLMODE", "disable"),
+		AdminDatabase: EnvOr("POSTGRES_ADMIN_DB", defaultAdminDatabase),
+		ExplicitName:  strings.TrimSpace(os.Getenv("POSTGRES_DB")),
 	}
 }
 
 // resolved makes DATABASE_URL and POSTGRES_DB agree on one database name.
 // Production once ran with DATABASE_URL=.../postgres and POSTGRES_DB=refratia:
-// EnsureDatabase prepared "refratia" while every read and write went to
+// ensureDatabase prepared "refratia" while every read and write went to
 // "postgres", so SQL rows were split across two databases without any error.
 // A conflict is refused instead of silently picking one side.
 func (config Config) resolved() (Config, error) {
@@ -79,20 +78,17 @@ func (config Config) resolved() (Config, error) {
 	return config, nil
 }
 
-// DB is the small persistence seam used by the backend. Its Query and Exec
-// methods intentionally expose pgx primitives so feature code can add tables
-// and CRUD operations without another abstraction layer.
 type DB struct {
 	Gorm *gorm.DB
 }
 
 // Open ensures the configured database exists, then opens and pings a pool.
-func Open(ctx context.Context) (*DB, error) {
-	config, err := ConfigFromEnv().resolved()
+func Open(ctx context.Context, config Config) (*DB, error) {
+	config, err := config.resolved()
 	if err != nil {
 		return nil, err
 	}
-	if err := EnsureDatabase(ctx, config); err != nil {
+	if err := ensureDatabase(ctx, config); err != nil {
 		return nil, err
 	}
 
@@ -115,13 +111,10 @@ func Open(ctx context.Context) (*DB, error) {
 	return &DB{Gorm: gormDB}, nil
 }
 
-// EnsureDatabase creates the configured database when it does not exist.
+// ensureDatabase creates the configured database when it does not exist.
 // The PostgreSQL user must be allowed to connect to the admin database and
 // create databases (usually CREATEDB or an administrative role).
-func EnsureDatabase(ctx context.Context, config Config) error {
-	if config.Name == "" {
-		config.Name = defaultDatabase
-	}
+func ensureDatabase(ctx context.Context, config Config) error {
 	if !databaseNamePattern.MatchString(config.Name) {
 		return fmt.Errorf("invalid postgres database name %q", config.Name)
 	}
@@ -140,11 +133,8 @@ func EnsureDatabase(ctx context.Context, config Config) error {
 		return fmt.Errorf("ping postgres admin database: %w", err)
 	}
 
-	var exists bool
-	if err := adminPool.QueryRow(ctx,
-		"SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)",
-		config.Name,
-	).Scan(&exists); err != nil {
+	exists, err := databaseExists(ctx, adminPool, config.Name)
+	if err != nil {
 		return fmt.Errorf("check postgres database: %w", err)
 	}
 	if exists {
@@ -154,7 +144,7 @@ func EnsureDatabase(ctx context.Context, config Config) error {
 	if _, err := adminPool.Exec(ctx, "CREATE DATABASE "+quoteIdentifier(config.Name)); err != nil {
 		// Another process may have created it between the existence check and
 		// CREATE DATABASE. Confirm that case before returning the original error.
-		if !databaseExists(ctx, adminPool, config.Name) {
+		if exists, _ := databaseExists(ctx, adminPool, config.Name); !exists {
 			return fmt.Errorf("create postgres database %q: %w", config.Name, err)
 		}
 	}
@@ -169,14 +159,6 @@ func (db *DB) Close() {
 	}
 }
 
-func (db *DB) Exec(sql string, args ...any) *gorm.DB {
-	return db.Gorm.Exec(sql, args...)
-}
-
-func (db *DB) AutoMigrate(models ...any) error {
-	return db.Gorm.AutoMigrate(models...)
-}
-
 func (config Config) dsn() string {
 	if config.URL != "" {
 		return config.URL
@@ -185,9 +167,6 @@ func (config Config) dsn() string {
 }
 
 func (config Config) adminDSN() (string, error) {
-	if config.AdminDatabase == "" {
-		config.AdminDatabase = defaultAdminDatabase
-	}
 	if config.URL == "" {
 		return config.dsnForDatabase(config.AdminDatabase), nil
 	}
@@ -211,12 +190,10 @@ func (config Config) dsnForDatabase(database string) string {
 	)
 }
 
-func databaseExists(ctx context.Context, pool *pgxpool.Pool, name string) bool {
+func databaseExists(ctx context.Context, pool *pgxpool.Pool, name string) (bool, error) {
 	var exists bool
-	return pool.QueryRow(ctx,
-		"SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)",
-		name,
-	).Scan(&exists) == nil && exists
+	err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name).Scan(&exists)
+	return exists, err
 }
 
 func quoteIdentifier(identifier string) string {
@@ -224,53 +201,19 @@ func quoteIdentifier(identifier string) string {
 }
 
 func envInt(name string, fallback int) int {
-	value, err := strconv.Atoi(os.Getenv(name))
+	value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name)))
 	if err != nil || value <= 0 {
 		return fallback
 	}
 	return value
 }
 
-func envOrDefault(name, fallback string) string {
-	if value := os.Getenv(name); value != "" {
+// EnvOr is the trimmed value of the variable name, or fallback when it is
+// unset or blank. shared/config uses it too (config imports database, so the
+// helper lives here).
+func EnvOr(name, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
 		return value
 	}
 	return fallback
-}
-
-func loadDotEnv() {
-	// Isolated test/benchmark runs must never inherit credentials from the
-	// developer .env (which may point at production Postgres/Tigris).
-	if os.Getenv("REFRATIA_NO_DOTENV") != "" {
-		return
-	}
-	for _, path := range []string{".env", "../.env", "backend/.env"} {
-		loadDotEnvFile(path)
-	}
-}
-
-func loadDotEnvFile(path string) {
-	contents, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-
-	for _, line := range strings.Split(string(contents), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		line = strings.TrimPrefix(line, "export ")
-		name, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		name = strings.TrimSpace(name)
-		if name == "" || os.Getenv(name) != "" {
-			continue
-		}
-		value = strings.TrimSpace(value)
-		value = strings.Trim(value, "\"'")
-		_ = os.Setenv(name, value)
-	}
 }

@@ -10,6 +10,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"refratia/backend/src/features/fileIdentification/extractionfields"
+	"refratia/backend/src/shared/examtype"
 )
 
 // ---- ground truth + spec (read-only inputs) ----
@@ -55,19 +58,6 @@ type GT struct {
 	} `json:"expected_exam_records"`
 	Files      []GTFile `json:"files"`
 	NeedsHuman []string `json:"needs_human"`
-}
-
-type SpecField struct {
-	Kind     string     `json:"kind"`
-	Decimals *int       `json:"decimals_printed"`
-	Role     string     `json:"protocol_role"`
-	AppPaths [][]string `json:"app_paths"`
-}
-
-type Spec struct {
-	AppExamKey map[string]*string              `json:"app_exam_key"`
-	Fields     map[string]map[string]SpecField `json:"fields"`
-	InProtocol map[string]bool                 `json:"in_protocol"`
 }
 
 func loadJSON(path string, v any) error {
@@ -168,8 +158,9 @@ func roundTo(x float64, dp int) float64 {
 	return math.Round(x*p) / p
 }
 
-// compareField returns (equal, got-display).
-func compareField(key string, gt FieldValue, spec SpecField, got any) bool {
+// compareField reports whether got matches the ground-truth value at the
+// printed precision (or within the ground truth's tolerance).
+func compareField(gt FieldValue, spec extractionfields.FieldSpec, got any) bool {
 	if s, ok := gt.Value.(string); ok {
 		gs, _ := got.(string)
 		if gs == "" {
@@ -187,8 +178,8 @@ func compareField(key string, gt FieldValue, spec SpecField, got any) bool {
 	}
 	g := nums[0]
 	dp := 0
-	if spec.Decimals != nil {
-		dp = *spec.Decimals
+	if spec.DecimalsPrinted != nil {
+		dp = *spec.DecimalsPrinted
 	}
 	abs := 0.0
 	if gt.Tolerance != nil {
@@ -225,12 +216,14 @@ func parseDiags(analysis any) map[string]Diag {
 
 // scorePatient scores every ground-truth field of one patient against the analyze payload.
 // classOK[file] reports whether the app classified that file as ground truth says.
-func scorePatient(slug string, g *GT, spec *Spec, analysis any, classOK map[string]bool) []FieldRes {
+func scorePatient(slug string, g *GT, spec *extractionfields.Spec, analysis any, classOK map[string]bool) []FieldRes {
 	diags := parseDiags(analysis)
-	hasDiags := len(diags) > 0
 	var res []FieldRes
 	for _, f := range g.Files {
-		keyPtr := spec.AppExamKey[f.ExamType]
+		appKey := "" // the app stores an exam only for official types
+		if examtype.IsOfficial(f.ExamType) {
+			appKey = f.ExamType
+		}
 		for eye, fields := range f.Fields {
 			for key, fv := range fields {
 				sp, known := spec.Fields[f.ExamType][key]
@@ -238,7 +231,7 @@ func scorePatient(slug string, g *GT, spec *Spec, analysis any, classOK map[stri
 					ExamType: f.ExamType, Eye: eye, Field: key, Role: fv.ProtocolRole, Expected: show(fv.Value)}
 				// Out-of-protocol documents are still extracted and scored, but never block:
 				// their fields are optional whatever role the ground truth gives them.
-				if in, ok := spec.InProtocol[f.ExamType]; ok && !in && r.Required() {
+				if exam, ok := examtype.Lookup(f.ExamType); ok && exam.Protocol == examtype.OutOfProtocol && r.Required() {
 					r.Role = "optional_out_of_protocol"
 				}
 				if fv.Verification != "agent_visual" {
@@ -246,7 +239,7 @@ func scorePatient(slug string, g *GT, spec *Spec, analysis any, classOK map[stri
 					res = append(res, r)
 					continue
 				}
-				if !known || keyPtr == nil || len(sp.AppPaths) == 0 {
+				if !known || appKey == "" || len(sp.AppPaths) == 0 {
 					r.Outcome = "not_in_app"
 					res = append(res, r)
 					continue
@@ -269,19 +262,11 @@ func scorePatient(slug string, g *GT, spec *Spec, analysis any, classOK map[stri
 						break
 					}
 				}
-				if !exists && key == "abcd_staging" { // adapter: the app stores numeric a/b/c/d, the printed summary is "A0 B0 C0 D"
-					if v, ok := walk(analysis, []string{"exams", *keyPtr, "eyes", eye, "abcd_keratoconus_staging"}); ok {
-						r.PathSeen = true
-						if c := composeABCD(v); c != "" {
-							got, exists = c, true
-						}
-					}
-				}
 				r.Got = "null"
 				if exists {
 					r.Got = show(got)
 				}
-				dg, hasDiag := diags[*keyPtr+"|"+eye+"|"+key]
+				dg, hasDiag := diags[appKey+"|"+eye+"|"+key]
 				switch {
 				case fv.Status == "valid" && fv.Value == nil:
 					if !exists {
@@ -295,7 +280,7 @@ func scorePatient(slug string, g *GT, spec *Spec, analysis any, classOK map[stri
 						r.Outcome = "conflicting"
 					case !exists:
 						r.Outcome = "missing"
-					case compareField(key, fv, sp, got):
+					case compareField(fv, sp, got):
 						r.Outcome = "pass"
 					default:
 						r.Outcome = "incorrect"
@@ -316,7 +301,7 @@ func scorePatient(slug string, g *GT, spec *Spec, analysis any, classOK map[stri
 						r.Stage, r.StageFrom = dg.Stage, "diagnostics"
 					default:
 						r.StageFrom = "inferred"
-						_, examPresent := walk(analysis, []string{"exams", *keyPtr, "eyes", eye})
+						_, examPresent := walk(analysis, []string{"exams", appKey, "eyes", eye})
 						switch {
 						case !classOK[f.File]:
 							r.Stage = "classification"
@@ -331,28 +316,12 @@ func scorePatient(slug string, g *GT, spec *Spec, analysis any, classOK map[stri
 						}
 					}
 				}
-				_ = hasDiags
 				res = append(res, r)
 			}
 		}
 	}
 	sort.Slice(res, func(i, j int) bool { return res[i].ID < res[j].ID })
 	return res
-}
-
-// normDate returns ISO date from ISO or DD/MM/YYYY strings ("" if unparseable).
-var isoRe = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})`)
-var dmyRe = regexp.MustCompile(`^(\d{1,2})/(\d{1,2})/(\d{4})$`)
-
-func normDate(s string) string {
-	s = strings.TrimSpace(s)
-	if m := isoRe.FindStringSubmatch(s); m != nil {
-		return m[1] + "-" + m[2] + "-" + m[3]
-	}
-	if m := dmyRe.FindStringSubmatch(s); m != nil {
-		return fmt.Sprintf("%s-%02s-%02s", m[3], m[2], m[1])
-	}
-	return ""
 }
 
 // ageViolations finds age/idade keys equal to 0 anywhere in the payload, or an age set while birth date is empty.
@@ -387,27 +356,6 @@ func ageViolations(analysis any) []string {
 	}
 	rec(analysis, "analysis")
 	return out
-}
-
-// composeABCD builds the printed Belin ABCD summary ("A0 B0 C0 D") from the app's numeric a/b/c/d
-// (benchmark-side adapter: grades are the rounded values; an empty d prints as bare "D").
-func composeABCD(v any) string {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return ""
-	}
-	out := ""
-	for _, k := range []string{"a", "b", "c"} {
-		f, ok := m[k].(float64)
-		if !ok {
-			return ""
-		}
-		out += fmt.Sprintf("%s%d ", strings.ToUpper(k), int(math.Round(f)))
-	}
-	if f, ok := m["d"].(float64); ok {
-		return out + fmt.Sprintf("D%d", int(math.Round(f)))
-	}
-	return out + "D"
 }
 
 // markContractMismatch flags fields whose app path exists in NO patient's output while the exam type is present

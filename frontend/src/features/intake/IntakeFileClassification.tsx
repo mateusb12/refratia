@@ -1,43 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Eye, FileSearch, LoaderCircle, TriangleAlert, X } from 'lucide-react'
-import { API_URL } from '../../shared/api'
-import { classifyFilename } from '../../shared/contracts/filenameClassification'
-import type { Eye as ExamEye, ExamKey as IntakeExamType } from '../../shared/contracts/patient-analysis'
+import { classifyFilename, examShortLabel, examTypes, type ExamKey } from '../../shared/contracts/examCatalog'
+import type { IntakeClassification, IntakeInspection } from '../../shared/contracts/intake'
 import { fileIcon } from '../../shared/fileIcon'
-import { calculateFileSHA256 } from './intakeCheckpoint'
+import { formatFileSize } from '../../shared/format'
+import type { IntakeFile } from './intakeCheckpoint'
 
-export interface IntakeClassification {
-  sha256: string
-  examType: IntakeExamType | ''
-  eye: ExamEye | ''
-}
-
-interface Inspection {
-  filename: string
-  sha256: string
-  contentType: string
-  size: number
-  pages?: number
-  width?: number
-  height?: number
-  recognizedExamType?: IntakeExamType
-  recognizedEye?: ExamEye
-  candidates: Array<{ examType: IntakeExamType; score: number; reason: string }>
-}
-
-const labels: Record<IntakeExamType, string> = {
-  pentacam_corneal_tomography: 'Pentacam',
-  iol_calculation: 'Biometria / EyeSuite',
-  refractometry: 'Auto-refrator / refratometria',
-  specular_microscopy: 'Microscopia especular',
-  fundus_retinography: 'Retinografia',
-  oct_retina: 'OCT de retina',
-}
-
-const types = Object.keys(labels) as IntakeExamType[]
-
-function metadataLine(item: Inspection) {
-  const details = [`${(item.size / 1024).toFixed(0)} KB`]
+function metadataLine(item: IntakeInspection) {
+  const details = [formatFileSize(item.size)]
   if (item.pages) details.push(`${item.pages} páginas`)
   if (item.width && item.height) details.push(`${item.width} × ${item.height}px`)
   return details.join(' · ')
@@ -45,107 +15,23 @@ function metadataLine(item: Inspection) {
 
 export default function IntakeFileClassification({
   files,
-  localPreviews,
-  value,
-  onChange,
+  inspections,
+  classifications,
+  loading,
+  error,
+  onClassify,
   onRemove,
 }: {
-  files: File[]
-  localPreviews: Record<string, string>
-  value: Record<string, IntakeClassification>
-  onChange: (next: Record<string, IntakeClassification>) => void
-  onRemove: (file: File) => void
+  files: IntakeFile[]
+  inspections: Record<string, IntakeInspection>
+  classifications: Record<string, IntakeClassification>
+  loading: boolean
+  error: string
+  onClassify: (sha256: string, change: Partial<Pick<IntakeClassification, 'examType' | 'eye'>>) => void
+  onRemove: (sha256: string) => void
 }) {
-  const [items, setItems] = useState<Inspection[]>([])
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
   const [draggedSha, setDraggedSha] = useState<string | null>(null)
-  const [collapsedPreviewFiles, setCollapsedPreviewFiles] = useState<Set<string>>(new Set())
-
-  useEffect(() => {
-    if (!files.length || !API_URL) return
-    const controller = new AbortController()
-    let active = true
-    let serverFinished = false
-
-    // Render the local filename classification immediately. The server also
-    // inspects PDF content, which can take longer than the user should have
-    // to wait before seeing and correcting the files.
-    void Promise.all(files.map(async (file): Promise<Inspection> => {
-      const sha256 = await calculateFileSHA256(file)
-      const filenameClassification = classifyFilename(file.name)
-      return {
-        filename: file.name,
-        sha256,
-        contentType: file.type,
-        size: file.size,
-        recognizedExamType: filenameClassification?.examType,
-        recognizedEye: filenameClassification?.eye,
-        candidates: [],
-      }
-    })).then((localItems) => {
-      if (!active || serverFinished) return
-      setItems(localItems)
-      const next: Record<string, IntakeClassification> = {}
-      localItems.forEach((item) => {
-        next[item.sha256] = {
-          sha256: item.sha256,
-          examType: item.recognizedExamType || '',
-          eye: item.recognizedEye || '',
-        }
-      })
-      onChange(next)
-    }).catch(() => undefined)
-
-    const body = new FormData()
-    files.forEach((file) => body.append('files', file))
-    setLoading(true)
-    setError('')
-    fetch(`${API_URL}/api/intakes/inspect`, { method: 'POST', body, signal: controller.signal })
-      .then(async (response) => {
-        const payload = await response.json()
-        if (!response.ok) {
-          throw new Error(
-            response.status === 404
-              ? 'O backend publicado ainda não possui a rota de inspeção (/api/intakes/inspect). Publique o backend atualizado.'
-              : payload.error ?? `Não foi possível inspecionar os arquivos (HTTP ${response.status}).`,
-          )
-        }
-        return payload as { files: Inspection[] }
-      })
-      .then((payload) => {
-        if (!active) return
-        serverFinished = true
-        const inspectedItems = payload.files
-        setItems(inspectedItems)
-        const next: Record<string, IntakeClassification> = {}
-        inspectedItems.forEach((item) => {
-          const previous = value[item.sha256]
-          if (previous) {
-            next[item.sha256] = previous
-            return
-          }
-          const suggestion = item.candidates.find((candidate) => candidate.score > 0)
-          const filenameClassification = classifyFilename(item.filename)
-          next[item.sha256] = {
-            sha256: item.sha256,
-            examType: item.recognizedExamType || filenameClassification?.examType || suggestion?.examType || '',
-            eye: item.recognizedEye || filenameClassification?.eye || '',
-          }
-        })
-        onChange(next)
-      })
-      .catch((inspectionError) => {
-        if (!controller.signal.aborted) setError(inspectionError instanceof Error ? inspectionError.message : 'Falha na inspeção.')
-      })
-      .finally(() => setLoading(false))
-    return () => {
-      active = false
-      controller.abort()
-    }
-    // A nova seleção de arquivos é a única mudança que deve refazer a inspeção.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [files])
+  const [collapsedPreviews, setCollapsedPreviews] = useState<Set<string>>(new Set())
 
   if (!files.length) return null
 
@@ -155,13 +41,12 @@ export default function IntakeFileClassification({
     { key: 'AO', label: 'Ambos os olhos', code: 'AO', detail: 'Exames que se aplicam aos dois olhos' },
   ] as const
 
-  const renderFile = (item: Inspection, fillContainer = false) => {
-    const classification = value[item.sha256] ?? { sha256: item.sha256, examType: '', eye: '' }
+  const renderFile = ({ file, sha256, previewUrl }: IntakeFile, fillContainer = false) => {
+    const item = inspections[sha256]
+    const classification = classifications[sha256]
     const suggestion = item.candidates.find((candidate) => candidate.score > 0)
-    const filenameClassification = classifyFilename(item.filename)
-    const selectedFile = files.find((file) => file.name === item.filename)
-    const recognized = Boolean((item.recognizedExamType && item.recognizedEye) || filenameClassification)
-    const previewOpen = !collapsedPreviewFiles.has(item.filename)
+    const recognized = Boolean((item.recognizedExamType && item.recognizedEye) || classifyFilename(item.filename))
+    const previewOpen = !collapsedPreviews.has(sha256)
     return (
       <div
         className={[
@@ -169,44 +54,42 @@ export default function IntakeFileClassification({
           fillContainer ? 'w-full' : 'w-fit',
         ].join(' ')}
         draggable
-        key={item.sha256}
+        key={sha256}
         onDragEnd={() => setDraggedSha(null)}
-        onDragStart={() => setDraggedSha(item.sha256)}
+        onDragStart={() => setDraggedSha(sha256)}
       >
         <div className="grid h-12 w-12 place-items-center overflow-hidden rounded-lg border border-border bg-surface">
-          {item.contentType.startsWith('image/') && localPreviews[item.filename]
-            ? <img alt="" className="h-full w-full object-cover" src={localPreviews[item.filename]} />
+          {item.contentType.startsWith('image/')
+            ? <img alt="" className="h-full w-full object-cover" src={previewUrl} />
             : <img alt="" className="h-10 w-10 object-contain" src={fileIcon(item.filename)} />}
         </div>
         <div className="min-w-0">
           <strong className="block truncate text-sm" title={item.filename}>{item.filename}</strong>
-          <span className="block truncate text-xs text-text-muted" title={`${metadataLine(item)}${suggestion ? ` · sugestão: ${labels[suggestion.examType]}` : ''}`}>
-            {metadataLine(item)}{suggestion ? ` · sugestão: ${labels[suggestion.examType]}` : ''}
+          <span className="block truncate text-xs text-text-muted" title={`${metadataLine(item)}${suggestion ? ` · sugestão: ${examShortLabel(suggestion.examType)}` : ''}`}>
+            {metadataLine(item)}{suggestion ? ` · sugestão: ${examShortLabel(suggestion.examType)}` : ''}
           </span>
-          {selectedFile && (
-            <button
+          <button
               className="mt-1 inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11px] font-semibold text-primary hover:text-primary-hover"
-              onClick={() => setCollapsedPreviewFiles((current) => {
+              onClick={() => setCollapsedPreviews((current) => {
                 const next = new Set(current)
-                if (previewOpen) next.add(item.filename)
-                else next.delete(item.filename)
+                if (previewOpen) next.add(sha256)
+                else next.delete(sha256)
                 return next
               })}
               type="button"
             >
               <Eye size={13} /> {previewOpen ? 'Ocultar prévia' : 'Ver prévia'}
             </button>
-          )}
         </div>
         <div className="col-span-2 grid min-w-0 grid-cols-1 gap-2 sm:contents">
           <select
             aria-label={`Tipo de ${item.filename}`}
             className="min-w-0 rounded-lg border border-border bg-surface px-3 py-2 text-sm"
-            onChange={(event) => onChange({ ...value, [item.sha256]: { ...classification, examType: event.target.value as IntakeExamType | '' } })}
+            onChange={(event) => onClassify(sha256, { examType: event.target.value as ExamKey | '' })}
             value={classification.examType}
           >
             <option value="">Escolha o tipo…</option>
-            {types.map((type) => <option key={type} value={type}>{labels[type]}</option>)}
+            {examTypes.map((type) => <option key={type.key} value={type.key}>{type.shortLabel}</option>)}
           </select>
           {recognized && (
             <span className="col-span-2 text-[10px] text-success sm:col-span-3">
@@ -217,25 +100,24 @@ export default function IntakeFileClassification({
         <button
           aria-label={`Remover ${item.filename}`}
           className="absolute right-2 top-2 grid h-8 w-8 place-items-center rounded-full text-text-muted hover:bg-danger-soft hover:text-danger"
-          disabled={!selectedFile}
-          onClick={() => { if (selectedFile) onRemove(selectedFile) }}
+          onClick={() => onRemove(sha256)}
           type="button"
         >
           <X size={15} />
         </button>
-        {previewOpen && selectedFile && (
+        {previewOpen && (
           <div className="col-span-full mt-2 overflow-hidden rounded-lg border border-border bg-surface">
-            {selectedFile.type === 'application/pdf' ? (
+            {file.type === 'application/pdf' ? (
               <iframe
                 className="h-[360px] w-full border-0"
-                src={localPreviews[item.filename]}
+                src={previewUrl}
                 title={`Prévia de ${item.filename}`}
               />
-            ) : selectedFile.type.startsWith('image/') ? (
+            ) : file.type.startsWith('image/') ? (
               <img
                 alt={`Prévia de ${item.filename}`}
                 className="max-h-[360px] w-full object-contain"
-                src={localPreviews[item.filename]}
+                src={previewUrl}
               />
             ) : (
               <p className="m-0 p-4 text-xs text-text-secondary">
@@ -264,8 +146,8 @@ export default function IntakeFileClassification({
       {error && <div className="flex gap-2 border-b border-warning/30 bg-warning-soft px-4 py-3 text-xs text-warning"><TriangleAlert size={15} />{error}</div>}
       <div className="grid gap-3 p-3 lg:grid-cols-2">
         {eyeGroups.map((group) => {
-          const groupItems = items.filter((item) => {
-            const eye = value[item.sha256]?.eye ?? ''
+          const groupItems = files.filter(({ sha256 }) => {
+            const eye = classifications[sha256].eye
             return eye === group.code || (eye === '' && group.code === 'OD')
           })
           const fullWidth = group.code === 'AO' && groupItems.length >= 2
@@ -280,7 +162,7 @@ export default function IntakeFileClassification({
               onDrop={(event) => {
                 event.preventDefault()
                 if (draggedSha) {
-                  onChange({ ...value, [draggedSha]: { ...value[draggedSha], eye: group.code } })
+                  onClassify(draggedSha, { eye: group.code })
                   setDraggedSha(null)
                 }
               }}
@@ -303,7 +185,7 @@ export default function IntakeFileClassification({
           )
         })}
       </div>
-      {items.length > 0 && items.every((item) => item.recognizedExamType && item.recognizedEye) && (
+      {files.every(({ sha256 }) => inspections[sha256].recognizedExamType && inspections[sha256].recognizedEye) && (
         <p className="mb-0 border-t border-border px-4 py-3 text-xs text-success">
           Todos os arquivos foram reconhecidos pela nomenclatura padronizada.
         </p>

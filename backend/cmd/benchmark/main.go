@@ -31,12 +31,18 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jackc/pgx/v5"
 	"os/signal"
+
+	"refratia/backend/src/features/fileIdentification/extractionfields"
+	"refratia/backend/src/shared/caselayout"
+	"refratia/backend/src/shared/config"
+	"refratia/backend/src/shared/examtype"
+	"refratia/backend/src/shared/fileStorage"
+	"refratia/backend/src/shared/progress"
 )
 
 const (
 	benchDB     = "refratia_bench"
 	benchBucket = "refratia-bench"
-	casesPrefix = "refratia/cases/"
 )
 
 type Check struct {
@@ -107,8 +113,8 @@ type env struct {
 	out               string
 	data              string
 	gtDir             string
-	spec              *Spec
-	s3                *s3.Client
+	spec              *extractionfields.Spec
+	s3                *fileStorage.Repository
 	pgURL             string
 	httpc             *http.Client
 	reForce           bool
@@ -167,8 +173,7 @@ func realMain() (code int) {
 		}
 	}
 	e := &env{data: *dataDir, gtDir: *gtDir, reForce: *reForce, httpc: &http.Client{}, analyzeTO: *analyzeTO, stepTO: *stepTO}
-	e.spec = &Spec{}
-	must(loadJSON(filepath.Join(e.gtDir, "_field_spec.json"), e.spec))
+	e.spec = extractionfields.Catalog
 	loadJSON(filepath.Join(e.gtDir, "_eligibility.json"), &e.elig) // optional
 	slugs := []string{"creso-aversa", "daniela-nogueira", "francisco", "maria-gorete", "rolmey"}
 	if *patients != "" {
@@ -283,14 +288,18 @@ func realMain() (code int) {
 }
 
 func saveJSON(path string, v any) {
-	b, _ := json.Marshal(v)
-	os.WriteFile(path, b, 0o644)
+	b, err := json.Marshal(v)
+	if err == nil {
+		err = os.WriteFile(path, b, 0o644)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "benchmark: save %s: %v\n", path, err)
+	}
 }
 
 func (e *env) setCur(step string) {
 	e.cur = step
-	b, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "step": step, "updated": time.Now().Format(time.RFC3339), "state": "running"})
-	os.WriteFile(filepath.Join(e.out, "state.json"), b, 0o644)
+	saveJSON(filepath.Join(e.out, "state.json"), map[string]any{"pid": os.Getpid(), "step": step, "updated": time.Now().Format(time.RFC3339), "state": "running"})
 }
 
 func pidAlive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
@@ -365,14 +374,9 @@ func must(err error) {
 // ---- environment + safety ----
 
 func (e *env) setupEnv(file string) {
-	b, err := os.ReadFile(file)
+	var err error
+	e.m, err = config.ReadEnvFile(file)
 	must(err)
-	e.m = map[string]string{}
-	for _, l := range strings.Split(string(b), "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSpace(l), "="); ok && !strings.HasPrefix(k, "#") {
-			e.m[k] = v
-		}
-	}
 	e.m["POSTGRES_DB"] = benchDB
 	e.m["DATABASE_URL"] = fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
 		e.m["POSTGRES_USER"], e.m["POSTGRES_PASSWORD"], e.m["POSTGRES_HOST"], e.m["POSTGRES_PORT"], benchDB)
@@ -394,14 +398,16 @@ func (e *env) setupEnv(file string) {
 	for k, v := range e.m {
 		e.vars = append(e.vars, k+"="+v)
 	}
-	e.s3 = s3.New(s3.Options{
+	// fileStorage.New reads credentials from this process's environment; the
+	// bench credentials live only in e.m, so the client is built here.
+	e.s3 = &fileStorage.Repository{Bucket: benchBucket, API: s3.New(s3.Options{
 		Region:                     "garage",
 		BaseEndpoint:               aws.String(e.m["GARAGE_S3_API_URL"]),
 		UsePathStyle:               true,
 		Credentials:                credentials.NewStaticCredentialsProvider(e.m["AWS_ACCESS_KEY_ID"], e.m["AWS_SECRET_ACCESS_KEY"], ""),
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
-	})
+	})}
 }
 
 func (e *env) pg(ctx context.Context, db string) *pgx.Conn {
@@ -420,23 +426,18 @@ func (e *env) resetInfra(ctx context.Context) {
 	objs, err := e.listObjects(ctx, "")
 	must(err)
 	for k := range objs {
-		_, err := e.s3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(benchBucket), Key: aws.String(k)})
-		must(err)
+		must(e.s3.Delete(ctx, k))
 	}
 	fmt.Printf("reset: db %s recreated, bucket %s emptied (%d objects)\n", benchDB, benchBucket, len(objs))
 }
 
 func (e *env) listObjects(ctx context.Context, prefix string) (map[string]int64, error) {
 	out := map[string]int64{}
-	p := s3.NewListObjectsV2Paginator(e.s3, &s3.ListObjectsV2Input{Bucket: aws.String(benchBucket), Prefix: aws.String(prefix)})
-	for p.HasMorePages() {
-		pg, err := p.NextPage(ctx)
+	for o, err := range e.s3.ListAll(ctx, prefix) {
 		if err != nil {
 			return nil, err
 		}
-		for _, o := range pg.Contents {
-			out[*o.Key] = aws.ToInt64(o.Size)
-		}
+		out[aws.ToString(o.Key)] = aws.ToInt64(o.Size)
 	}
 	return out, nil
 }
@@ -519,7 +520,7 @@ func (e *env) ensureBackend() error {
 
 // ---- HTTP ----
 
-func multipartBody(paths []string, cls any, process []string) (*bytes.Buffer, string) {
+func multipartBody(paths []string, cls any, reuse []string) (*bytes.Buffer, string) {
 	buf := &bytes.Buffer{}
 	w := multipart.NewWriter(buf)
 	for _, p := range paths {
@@ -538,9 +539,9 @@ func multipartBody(paths []string, cls any, process []string) (*bytes.Buffer, st
 		b, _ := json.Marshal(cls)
 		w.WriteField("classifications", string(b))
 	}
-	if process != nil {
-		b, _ := json.Marshal(process)
-		w.WriteField("processFiles", string(b))
+	if reuse != nil {
+		b, _ := json.Marshal(reuse)
+		w.WriteField("reuseFiles", string(b))
 	}
 	w.Close()
 	return buf, w.FormDataContentType()
@@ -582,15 +583,13 @@ func (e *env) inspect(ctx context.Context, paths []string) (map[string][2]string
 }
 
 // analyze posts everything in ONE request like the frontend (stream=1 NDJSON).
-func (e *env) analyze(ctx context.Context, paths []string, cls []map[string]string, process []string) (int, map[string]any, []byte, error) {
+// reuse lists the files whose stored result may be reused; nil lets every
+// file reuse one.
+func (e *env) analyze(ctx context.Context, paths []string, cls []map[string]string, reuse []string) (int, map[string]any, []byte, error) {
 	t := time.Now()
-	buf, ct := multipartBody(paths, cls, process)
+	buf, ct := multipartBody(paths, cls, reuse)
 	e.prof.span("client.build_body", e.label, t, nil, map[string]any{"bytes": buf.Len()})
-	q := "?stream=1"
-	if e.reForce && len(process) == 0 {
-		q += "&force=1"
-	}
-	resp, err := e.post(ctx, e.api+"/api/intakes/analyze"+q, buf, ct, "application/x-ndjson")
+	resp, err := e.post(ctx, e.api+"/api/intakes/analyze?stream=1", buf, ct, "application/x-ndjson")
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -606,13 +605,16 @@ func (e *env) analyze(ctx context.Context, paths []string, cls []map[string]stri
 				Message string          `json:"message"`
 				Payload json.RawMessage `json:"payload"`
 			}
-			if err := dec.Decode(&ev); err != nil {
+			if err := dec.Decode(&ev); err == io.EOF {
 				break
+			} else if err != nil {
+				// status 0: callers record a malformed or cut stream as an infra failure
+				return 0, nil, nil, fmt.Errorf("malformed analyze stream: %w", err)
 			}
 			switch ev.Type {
-			case "result":
+			case progress.EventResult:
 				payload = ev.Payload
-			case "error":
+			case progress.EventError:
 				status, msg = ev.Status, ev.Message
 			}
 		}
@@ -670,7 +672,7 @@ func (e *env) rows(ctx context.Context, c *pgx.Conn, q string) []map[string]any 
 func (e *env) snapshot(ctx context.Context) *Snap {
 	c := e.pg(ctx, benchDB)
 	defer c.Close(ctx)
-	objs, err := e.listObjects(ctx, casesPrefix)
+	objs, err := e.listObjects(ctx, caselayout.CasesPrefix)
 	must(err)
 	return &Snap{
 		Patients: e.rows(ctx, c, "SELECT to_jsonb(p) FROM patients p ORDER BY id"),
@@ -789,7 +791,7 @@ func (e *env) runPatient(ctx context.Context, slug string, pr *PatientRun) {
 	}
 	dir := filepath.Join(e.data, slug)
 	ents, _ := os.ReadDir(dir)
-	var paths, shas []string
+	var paths []string
 	byName := map[string]string{}
 	for _, en := range ents {
 		if en.IsDir() || strings.HasSuffix(en.Name(), ".json") {
@@ -797,7 +799,6 @@ func (e *env) runPatient(ctx context.Context, slug string, pr *PatientRun) {
 		}
 		p := filepath.Join(dir, en.Name())
 		paths = append(paths, p)
-		shas = append(shas, fileSHA(p))
 		byName[en.Name()] = fileSHA(p)
 	}
 	if len(paths) == 0 {
@@ -828,8 +829,8 @@ func (e *env) runPatient(ctx context.Context, slug string, pr *PatientRun) {
 		r := rec[f.File]
 		fr.RecType, fr.RecEye = r[0], r[1]
 		wantKey := ""
-		if k := e.spec.AppExamKey[f.ExamType]; k != nil {
-			wantKey = *k
+		if examtype.IsOfficial(f.ExamType) {
+			wantKey = f.ExamType
 		}
 		if r[0] != "" && r[1] != "" {
 			fr.Source = "recognized"
@@ -853,7 +854,7 @@ func (e *env) runPatient(ctx context.Context, slug string, pr *PatientRun) {
 	e.label = p + "analyze"
 	t := time.Now()
 	actx, cancel := withTO(ctx, e.analyzeTO)
-	status, payload, raw, err := e.analyze(actx, paths, cls, shas)
+	status, payload, raw, err := e.analyze(actx, paths, cls, []string{})
 	cancel()
 	pr.AnalyzeSecs = time.Since(t).Seconds()
 	timed("analyze", t, err)
@@ -861,7 +862,7 @@ func (e *env) runPatient(ctx context.Context, slug string, pr *PatientRun) {
 	if raw != nil {
 		os.WriteFile(filepath.Join(e.out, "raw", slug+".analyze.json"), raw, 0o644)
 	}
-	if status == 0 { // no HTTP answer: timeout, connection refused, backend died
+	if status == 0 { // no HTTP answer: timeout, connection refused, backend died, malformed stream
 		infra("analyze_no_response", fmt.Sprint(err))
 		return
 	}
@@ -924,14 +925,14 @@ func (e *env) runPatient(ctx context.Context, slug string, pr *PatientRun) {
 
 	// re-ingest: same folder again (checkpoints unless -reingest-force)
 	e.setCur(slug + ": re-ingest analyze")
-	var proc []string
+	var reuse []string // nil: checkpoints may be reused
 	if e.reForce {
-		proc = shas
+		reuse = []string{}
 	}
 	e.label = p + "reingest"
 	t = time.Now()
 	actx, cancel = withTO(ctx, e.analyzeTO)
-	st3, p3, raw3, err3 := e.analyze(actx, paths, cls, proc)
+	st3, p3, raw3, err3 := e.analyze(actx, paths, cls, reuse)
 	cancel()
 	timed("reingest", t, err3)
 	if st3 == 0 {
@@ -1053,7 +1054,7 @@ func identityChecks(g *GT, analysis any) []Check {
 		add("birth_date", true, "unverified (needs_human in ground truth); value not scored")
 	} else {
 		want, _ := g.Patient.BirthDate.Value.(string)
-		ok := normDate(bs) == want
+		ok := bs == want
 		add("birth_date", ok, map[bool]string{true: "match", false: "mismatch"}[ok])
 	}
 	v := ageViolations(analysis)
@@ -1083,7 +1084,7 @@ func persistenceChecks(g *GT, pre, post *Snap, shaByName map[string]string, conf
 		add("persistence", "patient_row_name", ok, d)
 		if g.Patient.BirthDate.Verification == "agent_visual" {
 			want, _ := g.Patient.BirthDate.Value.(string)
-			ok := normDate(sval(np[0], "birth_date")) == want
+			ok := sval(np[0], "birth_date") == want
 			add("persistence", "patient_row_birth_date", ok, map[bool]string{true: "match", false: "mismatch"}[ok])
 		}
 	}
@@ -1143,9 +1144,7 @@ func persistenceChecks(g *GT, pre, post *Snap, shaByName map[string]string, conf
 		}
 		cid := sval(r, "case_id")
 		if cid == "" {
-			if k := strings.TrimPrefix(sval(r, "object_key"), casesPrefix); k != sval(r, "object_key") {
-				cid = strings.SplitN(k, "/", 2)[0]
-			}
+			cid, _ = caselayout.CaseIDOf(sval(r, "object_key"))
 		}
 		cases[cid] = true
 	}
@@ -1178,20 +1177,20 @@ func persistenceChecks(g *GT, pre, post *Snap, shaByName map[string]string, conf
 		add("persistence", "exam_objects_exist_with_size", missing == 0, fmt.Sprintf("%d rows whose object is missing or has a different size", missing))
 	}
 	if caseID != "" {
-		_, ok := post.Objects[casesPrefix+caseID+"/paciente_compilado.json"]
+		_, ok := post.Objects[caselayout.MarkerKey(caseID)]
 		add("persistence", "marker_exists", ok, "case "+map[bool]string{true: "found", false: "marker object missing"}[ok])
 	} else {
 		add("persistence", "marker_exists", false, "no caseId in the confirm response and no case_id on the patient row")
 	}
 	// uncommitted garage garbage: objects under the cases prefix that no exam row or marker references
 	if caseID != "" {
-		refd := map[string]bool{casesPrefix + caseID + "/paciente_compilado.json": true}
+		refd := map[string]bool{caselayout.MarkerKey(caseID): true}
 		for _, r := range post.Exams {
 			refd[sval(r, "object_key")] = true
 		}
 		extra := 0
 		for k := range post.Objects {
-			if strings.HasPrefix(k, casesPrefix+caseID+"/") && !refd[k] {
+			if strings.HasPrefix(k, caselayout.CasePrefix(caseID)) && !refd[k] {
 				extra++
 			}
 		}

@@ -5,7 +5,7 @@ services:
       dockerfile: frontend/Dockerfile
       args:
         VITE_API_URL: ${VITE_API_URL:-https://api.refratia.matbessa.com.br}
-        VITE_SHOW_DEMO_CASES: ${VITE_SHOW_DEMO_CASES:-true}
+        VITE_CASE_DELETE_TOKEN: ${CASE_DELETE_TOKEN:-local-dev-delete-only}
     expose:
       - "80"
     depends_on:
@@ -16,9 +16,8 @@ services:
     build: ./backend
     environment:
       PORT: 3000
-      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}"
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
       CASE_DELETE_TOKEN: ${CASE_DELETE_TOKEN:-local-dev-delete-only}
-      FILE_STORAGE_DRIVER: ${FILE_STORAGE_DRIVER:-minio}
       BUCKET_NAME: ${BUCKET_NAME:-refratia}
       AWS_REGION: ${AWS_REGION:-us-east-1}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-minioadmin}

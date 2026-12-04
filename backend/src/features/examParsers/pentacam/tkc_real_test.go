@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // TKC cells read visually on every local Pentacam (independent audit): the
@@ -12,10 +14,7 @@ import (
 // printed_dash hint with no value, a class as its canonical KC value, and
 // never as a bare number.
 func TestTKCFromRealDocuments(t *testing.T) {
-	files, _ := filepath.Glob("../../../../../frontend/data/*/PENTACAM*.pdf")
-	if len(files) == 0 {
-		t.Skip("no real Pentacam documents available")
-	}
+	files := testcorpus.Glob(t, "*/PENTACAM*.pdf")
 	for _, f := range files {
 		exam, hints := cachedExtractPDFWithHints(t, f)
 		topometric, _ := exam["topometric_indices_8mm"].(map[string]any)

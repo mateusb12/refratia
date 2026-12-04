@@ -2,7 +2,10 @@ package patient
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
+
+	"refratia/backend/src/shared/examtype"
 )
 
 func Merge(existing, incoming map[string]any) map[string]any {
@@ -454,37 +457,6 @@ func rebuildExamSources(analysis map[string]any) {
 	}
 }
 
-func mergeStringLists(existingRaw, incomingRaw any) []any {
-	result := make([]any, 0)
-	seen := map[string]bool{}
-
-	appendValue := func(value string) {
-		value = strings.TrimSpace(value)
-		if value == "" || seen[value] {
-			return
-		}
-		seen[value] = true
-		result = append(result, value)
-	}
-
-	for _, raw := range []any{existingRaw, incomingRaw} {
-		switch values := raw.(type) {
-		case []any:
-			for _, item := range values {
-				if value, ok := item.(string); ok {
-					appendValue(value)
-				}
-			}
-		case []string:
-			for _, value := range values {
-				appendValue(value)
-			}
-		}
-	}
-
-	return result
-}
-
 func cloneMap(value map[string]any) map[string]any {
 	if value == nil {
 		return map[string]any{}
@@ -517,21 +489,66 @@ func cloneValue(value any) any {
 	return cloned
 }
 
-func ReferencedSourcePaths(analysis map[string]any) map[string]bool {
-	result := map[string]bool{}
-
-	files, _ := analysis["source_files"].([]any)
-	for _, raw := range files {
-		source, ok := raw.(map[string]any)
-		if !ok {
+// RemoveSource drops the source document at path from analysis: its
+// source_files entry, its path in the exam's source list, and the exam's eyes
+// that no remaining document of that exam covers (an AO document covers OD
+// and OS). An exam left with neither sources nor eyes is removed. It reports
+// whether path was a source of the analysis.
+func RemoveSource(analysis map[string]any, path string) bool {
+	sourceFiles, _ := analysis["source_files"].([]any)
+	removedExam, removedEye, found := "", "", false
+	kept := make([]any, 0, len(sourceFiles))
+	for _, raw := range sourceFiles {
+		if file, ok := raw.(map[string]any); ok && file["path"] == path {
+			found = true
+			removedExam, _ = file["exam"].(string)
+			removedEye, _ = file["eye"].(string)
 			continue
 		}
+		kept = append(kept, raw)
+	}
+	if !found {
+		return false
+	}
+	analysis["source_files"] = kept
 
-		path, _ := source["path"].(string)
-		if path != "" {
-			result[path] = true
+	exams, _ := analysis["exams"].(map[string]any)
+	exam, _ := exams[removedExam].(map[string]any)
+	if removedExam == "" || exam == nil {
+		return true
+	}
+	if sources, ok := exam["source"].([]any); ok {
+		remaining := make([]any, 0, len(sources))
+		for _, source := range sources {
+			if source != path {
+				remaining = append(remaining, source)
+			}
+		}
+		exam["source"] = remaining
+	}
+	if eyes, ok := exam["eyes"].(map[string]any); ok && removedEye != "" {
+		for _, eye := range examtype.DocumentEyes(removedEye) {
+			if !examCoversEye(kept, removedExam, eye) {
+				delete(eyes, eye)
+			}
 		}
 	}
+	sources, _ := exam["source"].([]any)
+	eyes, _ := exam["eyes"].(map[string]any)
+	if len(sources) == 0 && len(eyes) == 0 {
+		delete(exams, removedExam)
+	}
+	return true
+}
 
-	return result
+func examCoversEye(sourceFiles []any, examKey, eye string) bool {
+	for _, raw := range sourceFiles {
+		file, _ := raw.(map[string]any)
+		fileExam, _ := file["exam"].(string)
+		fileEye, _ := file["eye"].(string)
+		if fileExam == examKey && slices.Contains(examtype.DocumentEyes(fileEye), eye) {
+			return true
+		}
+	}
+	return false
 }

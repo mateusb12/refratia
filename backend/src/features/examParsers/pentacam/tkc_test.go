@@ -47,20 +47,13 @@ func TestPentacamFocusedTKCStatus(t *testing.T) {
 		{"agreement", []string{"TKC: KK 2", "x TKC: kc2"}, "KC2", "valid"},
 		{"one reading, one unreadable", []string{"TKC: I", "TKC: KK 2"}, "KC2", "valid"},
 		{"garbled label ignored", []string{"TK C: KK 3", "CKI: 1.03"}, "", "missing"},
+		{"dash without colon", []string{"TKC -"}, "—", "valid"},
+		{"KISA on the next line", []string{"TKC: I\nKISA: 2.600"}, "", "unreadable"},
 	} {
 		v, st := pentacamFocusedTKC(c.texts)
 		if v != c.val || st != c.st {
 			t.Errorf("%s: got %q,%q want %q,%q", c.name, v, st, c.val, c.st)
 		}
-	}
-}
-
-func TestPentacamTKCParserNoKISAContamination(t *testing.T) {
-	if v, ok := pentacamTKC("TKC: I\nKISA: 2.600"); ok {
-		t.Fatalf("got %q", v)
-	}
-	if v, ok := pentacamTKC("TKC -"); !ok || v != "—" {
-		t.Fatalf("got %q %v", v, ok)
 	}
 }
 

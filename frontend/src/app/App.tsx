@@ -5,7 +5,6 @@ import BenchmarkOcrPage from '../features/benchmark/BenchmarkOcrPage'
 import NewAnalysisPage from '../features/intake/NewAnalysisPage'
 import ProtocolPage from '../features/protocol/ProtocolPage'
 import ReportsPage from '../features/reports/ReportsPage'
-import { BUNDLED_REPORT_ID } from '../features/reports/reportModel'
 import RoadmapPage from '../features/roadmap/RoadmapPage'
 import SavedExamsPage from '../features/saved-exams/SavedExamsPage'
 import { useCaseList } from '../shared/cases'
@@ -114,13 +113,7 @@ export default function App() {
             <h1 className="mb-0 mt-1 font-display text-2xl tracking-[-0.035em]">{section.label}</h1>
           </div>
           <div className="flex items-center gap-3">
-            {reportId === BUNDLED_REPORT_ID ? (
-              <span className="hidden items-center gap-2 rounded-full border border-border bg-surface px-3 py-2 text-sm text-text-secondary sm:flex">
-                <span className="h-[7px] w-[7px] rounded-full bg-danger" />
-                Caso real
-              </span>
-            ) : (
-              <button
+            <button
                 aria-label="Ocultar a navegação por 10 segundos"
                 className="hidden items-center gap-2 rounded-full border border-border bg-surface px-3 py-2 text-sm text-text-secondary hover:border-border-strong sm:flex"
                 onClick={hideHeader}
@@ -130,7 +123,6 @@ export default function App() {
                 <span className="h-[7px] w-[7px] rounded-full bg-warning" />
                 Ambiente demonstrativo
               </button>
-            )}
             <button
               aria-label={theme === 'dark' ? 'Ativar tema claro' : 'Ativar tema escuro'}
               className="grid h-[39px] w-[39px] place-items-center rounded-[11px] border border-border bg-surface shadow-sm hover:border-border-strong"
@@ -143,6 +135,9 @@ export default function App() {
         </header>}
 
         <section className="mx-auto w-full max-w-[1320px] overflow-x-hidden px-[clamp(16px,4vw,56px)] pb-14 pt-8">
+          {caseList.error && (
+            <p className="mb-5 mt-0 rounded-lg border border-danger bg-danger-soft p-3 text-sm font-semibold text-danger" role="alert">{caseList.error}</p>
+          )}
           {/* Stays mounted so an intake in progress survives navigation. */}
           <NewAnalysisPage
             visible={section.id === 'intake'}

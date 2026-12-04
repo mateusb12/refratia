@@ -1,28 +1,9 @@
 {
   "schema_version": "refratia-groundtruth/1",
-  "app_exam_key": {
-    "pentacam_corneal_tomography": "pentacam_corneal_tomography",
-    "iol_calculation": "iol_calculation",
-    "specular_microscopy": "specular_microscopy",
-    "refractometry": "refractometry",
-    "fundus_retinography": "fundus_retinography",
-    "oct_retina": "oct_retina",
-    "anterior_segment_photo": null,
-    "corneal_topography_other": null
-  },
-  "in_protocol": {
-    "pentacam_corneal_tomography": true,
-    "iol_calculation": true,
-    "specular_microscopy": true,
-    "refractometry": true,
-    "fundus_retinography": true,
-    "oct_retina": true,
-    "anterior_segment_photo": false,
-    "corneal_topography_other": false
-  },
   "fields": {
     "pentacam_corneal_tomography": {
       "qi": {
+        "label": "Qualidade (QI)",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -47,6 +28,7 @@
         ]
       },
       "k1_d": {
+        "label": "K1",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 1,
@@ -67,6 +49,7 @@
         ]
       },
       "k2_d": {
+        "label": "K2",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 1,
@@ -87,6 +70,7 @@
         ]
       },
       "km_d": {
+        "label": "Km",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 1,
@@ -107,6 +91,7 @@
         ]
       },
       "astig_ant_d": {
+        "label": "Astigmatismo corneano anterior",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 1,
@@ -127,6 +112,7 @@
         ]
       },
       "axis_flat_deg": {
+        "label": "Eixo plano — córnea anterior",
         "unit": "deg",
         "kind": "num",
         "decimals_printed": 1,
@@ -147,6 +133,7 @@
         ]
       },
       "kmax_ant_d": {
+        "label": "Kmax anterior",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 1,
@@ -175,6 +162,7 @@
         ]
       },
       "pachy_thinnest_um": {
+        "label": "Paquimetria — ponto mais fino",
         "unit": "um",
         "kind": "int",
         "decimals_printed": 0,
@@ -195,6 +183,7 @@
         ]
       },
       "pachy_pupil_center_um": {
+        "label": "Paquimetria — centro pupilar",
         "unit": "um",
         "kind": "int",
         "decimals_printed": 0,
@@ -215,6 +204,7 @@
         ]
       },
       "pachy_vertex_um": {
+        "label": "Paquimetria — ápice",
         "unit": "um",
         "kind": "int",
         "decimals_printed": 0,
@@ -235,6 +225,7 @@
         ]
       },
       "acd_ext_mm": {
+        "label": "ACD externa",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -255,12 +246,13 @@
         ]
       },
       "acd_int_mm": {
+        "label": "ACD interna",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
         "plausible_range": [
-          1.0,
-          5.0
+          1,
+          5
         ],
         "protocol_role": "decisive",
         "app_paths": [
@@ -283,6 +275,7 @@
         ]
       },
       "pns": {
+        "label": "PNS (estadiamento nuclear)",
         "unit": "",
         "kind": "int",
         "decimals_printed": 0,
@@ -311,6 +304,7 @@
         ]
       },
       "z40_6mm_um": {
+        "label": "Total Corneal Z40 — 6 mm",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -331,6 +325,7 @@
         ]
       },
       "bad_d": {
+        "label": "BAD-D",
         "unit": "",
         "kind": "num",
         "decimals_printed": 2,
@@ -351,6 +346,7 @@
         ]
       },
       "art_max_um": {
+        "label": "ARTmax",
         "unit": "um",
         "kind": "int",
         "decimals_printed": 0,
@@ -371,6 +367,7 @@
         ]
       },
       "isv": {
+        "label": "ISV",
         "unit": "",
         "kind": "int",
         "decimals_printed": 0,
@@ -391,6 +388,7 @@
         ]
       },
       "iva": {
+        "label": "IVA",
         "unit": "",
         "kind": "num",
         "decimals_printed": 2,
@@ -411,6 +409,7 @@
         ]
       },
       "iha": {
+        "label": "IHA",
         "unit": "",
         "kind": "num",
         "decimals_printed": 1,
@@ -431,6 +430,7 @@
         ]
       },
       "ihd": {
+        "label": "IHD",
         "unit": "",
         "kind": "num",
         "decimals_printed": 3,
@@ -451,6 +451,7 @@
         ]
       },
       "ki": {
+        "label": "KI",
         "unit": "",
         "kind": "num",
         "decimals_printed": 2,
@@ -471,6 +472,7 @@
         ]
       },
       "cki": {
+        "label": "CKI",
         "unit": "",
         "kind": "num",
         "decimals_printed": 2,
@@ -491,6 +493,7 @@
         ]
       },
       "tkc": {
+        "label": "TKC",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -508,6 +511,7 @@
         ]
       },
       "abcd_staging": {
+        "label": "Estadiamento ABCD",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -525,6 +529,7 @@
         ]
       },
       "coma_z31_5mm_um": {
+        "label": "Z31 Coma — 5 mm",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -547,6 +552,7 @@
         ]
       },
       "coma_z31_5mm_axis_deg": {
+        "label": "Eixo do Z31 Coma — 5 mm",
         "unit": "deg",
         "kind": "int",
         "decimals_printed": 0,
@@ -569,6 +575,7 @@
         ]
       },
       "coma_z31_6mm_um": {
+        "label": "Z31 Coma — 6 mm",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -591,6 +598,7 @@
         ]
       },
       "aberr_max_diameter_mm": {
+        "label": "Diâmetro máximo da aberrometria",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -602,6 +610,7 @@
         "app_paths": []
       },
       "coma0_4mm_wfa_ant_um": {
+        "label": "Coma 0° — 4 mm, WFA Anterior",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -623,6 +632,7 @@
         ]
       },
       "coma90_4mm_wfa_ant_um": {
+        "label": "Coma 90° — 4 mm, WFA Anterior",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -644,6 +654,7 @@
         ]
       },
       "coma0_4mm_wfa_post_um": {
+        "label": "Coma 0° — 4 mm, WFA Posterior",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -665,6 +676,7 @@
         ]
       },
       "coma90_4mm_wfa_post_um": {
+        "label": "Coma 90° — 4 mm, WFA Posterior",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -686,6 +698,7 @@
         ]
       },
       "coma0_4mm_wfa_cornea_um": {
+        "label": "Coma 0° — 4 mm, WFA Córnea",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -707,6 +720,7 @@
         ]
       },
       "coma90_4mm_wfa_cornea_um": {
+        "label": "Coma 90° — 4 mm, WFA Córnea",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -728,6 +742,7 @@
         ]
       },
       "coma_4mm_wfa_cornea_magnitude_um": {
+        "label": "Magnitude do coma — 4 mm, WFA Córnea",
         "unit": "um",
         "kind": "num",
         "decimals_printed": 3,
@@ -741,6 +756,7 @@
     },
     "iol_calculation": {
       "lens_status": {
+        "label": "Status do cristalino",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -757,6 +773,7 @@
         ]
       },
       "measurement_date": {
+        "label": "Data da medida",
         "unit": "",
         "kind": "date",
         "decimals_printed": null,
@@ -773,6 +790,7 @@
         ]
       },
       "al_mm": {
+        "label": "Comprimento axial",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -792,6 +810,7 @@
         ]
       },
       "cct_um": {
+        "label": "Espessura corneana central (CCT)",
         "unit": "um",
         "kind": "int",
         "decimals_printed": 0,
@@ -811,12 +830,13 @@
         ]
       },
       "ad_mm": {
+        "label": "Profundidade do aquoso (AD)",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
         "plausible_range": [
-          1.0,
-          5.0
+          1,
+          5
         ],
         "protocol_role": "cross_check",
         "app_paths": [
@@ -830,6 +850,7 @@
         ]
       },
       "acd_mm": {
+        "label": "ACD",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -849,6 +870,7 @@
         ]
       },
       "lt_mm": {
+        "label": "Espessura do cristalino",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -868,6 +890,7 @@
         ]
       },
       "k1_d": {
+        "label": "K1",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -888,6 +911,7 @@
         ]
       },
       "k1_radius_mm": {
+        "label": "Raio K1",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -908,6 +932,7 @@
         ]
       },
       "k1_axis_deg": {
+        "label": "Eixo K1",
         "unit": "deg",
         "kind": "int",
         "decimals_printed": 0,
@@ -928,6 +953,7 @@
         ]
       },
       "k2_d": {
+        "label": "K2",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -948,6 +974,7 @@
         ]
       },
       "k2_radius_mm": {
+        "label": "Raio K2",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -968,6 +995,7 @@
         ]
       },
       "k2_axis_deg": {
+        "label": "Eixo K2",
         "unit": "deg",
         "kind": "int",
         "decimals_printed": 0,
@@ -988,6 +1016,7 @@
         ]
       },
       "k_mean_d": {
+        "label": "Km",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -1008,6 +1037,7 @@
         ]
       },
       "k_mean_radius_mm": {
+        "label": "Raio Km",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -1028,6 +1058,7 @@
         ]
       },
       "astig_d": {
+        "label": "Astigmatismo da biometria",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -1048,6 +1079,7 @@
         ]
       },
       "astig_axis_deg": {
+        "label": "Eixo do astigmatismo",
         "unit": "deg",
         "kind": "int",
         "decimals_printed": 0,
@@ -1068,6 +1100,7 @@
         ]
       },
       "wtw_mm": {
+        "label": "White-to-white",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 2,
@@ -1087,6 +1120,7 @@
         ]
       },
       "target_refraction_d": {
+        "label": "Refração alvo",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -1108,6 +1142,7 @@
     },
     "specular_microscopy": {
       "cell_density_cells_mm2": {
+        "label": "Densidade endotelial",
         "unit": "cells/mm2",
         "kind": "int",
         "decimals_printed": 0,
@@ -1134,6 +1169,7 @@
         ]
       },
       "num_cells": {
+        "label": "Número de células",
         "unit": "cells",
         "kind": "int",
         "decimals_printed": 0,
@@ -1153,6 +1189,7 @@
         ]
       },
       "avg_area_um2": {
+        "label": "Área celular média",
         "unit": "um2",
         "kind": "int",
         "decimals_printed": 0,
@@ -1172,6 +1209,7 @@
         ]
       },
       "sd_um2": {
+        "label": "Desvio padrão da área celular",
         "unit": "um2",
         "kind": "int",
         "decimals_printed": 0,
@@ -1191,6 +1229,7 @@
         ]
       },
       "cv_pct": {
+        "label": "Coeficiente de variação",
         "unit": "%",
         "kind": "int",
         "decimals_printed": 0,
@@ -1210,6 +1249,7 @@
         ]
       },
       "max_area_um2": {
+        "label": "Área celular máxima",
         "unit": "um2",
         "kind": "int",
         "decimals_printed": 0,
@@ -1229,6 +1269,7 @@
         ]
       },
       "min_area_um2": {
+        "label": "Área celular mínima",
         "unit": "um2",
         "kind": "int",
         "decimals_printed": 0,
@@ -1248,6 +1289,7 @@
         ]
       },
       "hex_pct": {
+        "label": "Células hexagonais",
         "unit": "%",
         "kind": "int",
         "decimals_printed": 0,
@@ -1267,6 +1309,7 @@
         ]
       },
       "ct_um": {
+        "label": "Espessura corneana",
         "unit": "um",
         "kind": "int",
         "decimals_printed": 0,
@@ -1288,6 +1331,7 @@
     },
     "refractometry": {
       "refraction_type": {
+        "label": "Tipo de refração",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -1311,6 +1355,7 @@
         ]
       },
       "sphere_d": {
+        "label": "Esfera",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -1335,9 +1380,11 @@
             "refraction",
             "sphere_d"
           ]
-        ]
+        ],
+        "device_step": 0.25
       },
       "cylinder_d": {
+        "label": "Cilindro",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -1362,9 +1409,11 @@
             "refraction",
             "cylinder_d"
           ]
-        ]
+        ],
+        "device_step": 0.25
       },
       "axis_deg": {
+        "label": "Eixo",
         "unit": "deg",
         "kind": "int",
         "decimals_printed": 0,
@@ -1392,6 +1441,7 @@
         ]
       },
       "vertex_distance_mm": {
+        "label": "Distância vértice",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 1,
@@ -1411,6 +1461,7 @@
         ]
       },
       "cyl_form": {
+        "label": "Forma do cilindro",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -1419,6 +1470,7 @@
         "app_paths": []
       },
       "pd_mm": {
+        "label": "Distância pupilar",
         "unit": "mm",
         "kind": "num",
         "decimals_printed": 0,
@@ -1438,6 +1490,7 @@
         ]
       },
       "iop_avg_mmhg": {
+        "label": "PIO média",
         "unit": "mmHg",
         "kind": "num",
         "decimals_printed": 1,
@@ -1451,6 +1504,7 @@
     },
     "fundus_retinography": {
       "mode": {
+        "label": "Modo do exame",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -1467,6 +1521,7 @@
         ]
       },
       "findings": {
+        "label": "Achados",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -1485,6 +1540,7 @@
     },
     "anterior_segment_photo": {
       "mode": {
+        "label": "Modo do exame",
         "unit": "",
         "kind": "str",
         "decimals_printed": null,
@@ -1495,6 +1551,7 @@
     },
     "corneal_topography_other": {
       "simk_3mm_steep_d": {
+        "label": "SimK 3 mm — meridiano curvo",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -1506,6 +1563,7 @@
         "app_paths": []
       },
       "simk_3mm_steep_axis_deg": {
+        "label": "Eixo do SimK 3 mm curvo",
         "unit": "deg",
         "kind": "int",
         "decimals_printed": 0,
@@ -1517,6 +1575,7 @@
         "app_paths": []
       },
       "simk_3mm_flat_d": {
+        "label": "SimK 3 mm — meridiano plano",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,
@@ -1528,6 +1587,7 @@
         "app_paths": []
       },
       "simk_3mm_flat_axis_deg": {
+        "label": "Eixo do SimK 3 mm plano",
         "unit": "deg",
         "kind": "int",
         "decimals_printed": 0,
@@ -1539,6 +1599,7 @@
         "app_paths": []
       },
       "simk_3mm_cyl_d": {
+        "label": "Cilindro SimK 3 mm",
         "unit": "D",
         "kind": "num",
         "decimals_printed": 2,

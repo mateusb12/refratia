@@ -4,18 +4,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // Regression: Pentacam pages with a bare "ID:" / "Nome:" label (no value beside
 // it) used to be blocked as "identificador ainda visível".
 func TestAnonymizerRedactsBareLabelsOnRealPentacam(t *testing.T) {
-	if testing.Short() {
-		t.Skip("slow: full OCR of real documents")
-	}
-	files, _ := filepath.Glob("../../../../frontend/data/creso-aversa/PENTACAM*.pdf")
-	if len(files) == 0 {
-		t.Skip("no local documents")
-	}
+	files := testcorpus.Glob(t, "creso-aversa/PENTACAM*.pdf")
 	for _, path := range files {
 		data, err := os.ReadFile(path)
 		if err != nil {

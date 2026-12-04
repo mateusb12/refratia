@@ -17,7 +17,7 @@ import (
 
 // Native-pixel reader for image-only Pentacam PDFs: every page is a single
 // embedded JPEG (/DCTDecode). Pixel-exact bitmap glyphs can be read from it
-// without OCR. readAnchoredNative (anchors.go) uses it to fill cells Tesseract
+// without OCR. readAnchored (anchors.go) uses it to fill cells Tesseract
 // could not read and to veto values the glyphs contradict; every function
 // fails closed (nil / ok=false) when the structure is not the expected one.
 
@@ -255,19 +255,6 @@ func (c cropPix) at(x, y int) (int, int, int) {
 func (c cropPix) lum(x, y int) int {
 	r, g, b := c.at(x, y)
 	return (299*r + 587*g + 114*b) / 1000
-}
-
-func longestRun(n int, f func(int) bool) int {
-	best, cur := 0, 0
-	for i := 0; i < n; i++ {
-		if f(i) {
-			cur++
-			best = max(best, cur)
-		} else {
-			cur = 0
-		}
-	}
-	return best
 }
 
 // tight is the ink extent of one column-separated group (inclusive).

@@ -1,344 +1,337 @@
 import { useEffect, useRef, useState } from 'react'
-import { API_URL } from '../../shared/api'
+import { API_URL, ApiError, isNdjson, readJson, readNdjson, request } from '../../shared/api'
 import type { SavedCase } from '../../shared/cases'
+import { classifyFilename } from '../../shared/contracts/examCatalog'
+import type {
+  ClaudeEngineStatus,
+  ClaudeIdentityResponse,
+  FileCheckpoint,
+  IdentityReviewCandidate,
+  IntakeClassification,
+  IntakeInspection,
+} from '../../shared/contracts/intake'
 import { isIntakePreview, type ClaudeAnonymizationPreview, type IntakeAnalysis, type IntakePreview } from '../../shared/contracts/patient-analysis'
-import { type IntakeClassification } from './IntakeFileClassification'
-import {
-  intakeFileCheckpointKey,
-  inspectIntakeFileCheckpoints,
-  type IntakeFileCheckpointState,
-} from './intakeCheckpoint'
-import {
-  createInitialIntakeFileProgress,
-  type IntakeFileProgressState,
-  type IntakeStreamEvent,
-  updateIntakeFileProgress,
-} from './intakeProgress'
+import { STREAM_EVENT, type StreamEvent } from '../../shared/contracts/stream'
+import { clampPercent } from '../../shared/format'
+import { calculateFileSHA256, inspectIntakeFileCheckpoints, type IntakeFile } from './intakeCheckpoint'
+import { createInitialIntakeFileProgress, type IntakeFileProgressState, updateIntakeFileProgress } from './intakeProgress'
 
 const ACTIVE_RUN_KEY = 'refratia.activeIntakeRun'
 
-type ExtractionEngine = 'ocr' | 'claude'
+export type ExtractionEngine = 'ocr' | 'claude'
 
-interface ClaudeEngineStatus {
-  available: boolean
-  mode?: 'live' | 'fixture'
-  model?: string
-  reason?: string
+// 'anonymize' exists only for the Claude engine; the order is shared, so steps compare the same way for both.
+const STEP_ORDER = ['upload', 'documents', 'classify', 'anonymize', 'analyze', 'review'] as const
+export type IntakeStep = (typeof STEP_ORDER)[number]
+
+export const isStepAfter = (step: IntakeStep, other: IntakeStep) => STEP_ORDER.indexOf(step) > STEP_ORDER.indexOf(other)
+
+export const intakeSteps = (engine: ExtractionEngine): IntakeStep[] =>
+  engine === 'claude' ? [...STEP_ORDER] : STEP_ORDER.filter((step) => step !== 'anonymize')
+
+type IdentityDecision = { action: 'existing'; caseId: string } | { action: 'new' }
+
+const isComplete = (item: IntakeClassification) => Boolean(item.examType && item.eye)
+
+const localInspection = ({ file, sha256 }: IntakeFile): IntakeInspection =>
+  ({ filename: file.name, sha256, contentType: file.type, size: file.size, candidates: [] })
+
+// Recognized by the server (content, then canonical filename) > free-form filename > first candidate with a positive
+// score. The server reads only canonical names, so the free-form filename stays a signal of its own.
+function suggestedClassification(item: IntakeInspection): IntakeClassification {
+  const fromName = classifyFilename(item.filename)
+  const suggestion = item.candidates.find((candidate) => candidate.score > 0)
+  return {
+    sha256: item.sha256,
+    examType: item.recognizedExamType || fromName?.examType || suggestion?.examType || '',
+    eye: item.recognizedEye || fromName?.eye || '',
+  }
 }
 
 export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void) {
-  const [intakeWorkflowStep, setIntakeWorkflowStep] = useState(1)
-  const [intakeReachedStep, setIntakeReachedStep] = useState(1)
-  const [intakeFiles, setIntakeFiles] = useState<File[]>([])
-  const [intakeClassifications, setIntakeClassifications] = useState<Record<string, IntakeClassification>>({})
-  const [intakeLocalPreviews, setIntakeLocalPreviews] = useState<Record<string, string>>({})
-  const [intakePreview, setIntakePreview] = useState<IntakePreview | null>(null)
-  const [intakeBusy, setIntakeBusy] = useState(false)
-  const [identityReview, setIdentityReview] = useState<Array<{ caseId: string; name: string }> | null>(null)
-  const intakeAbortController = useRef<AbortController | null>(null)
-  const intakeRunId = useRef<number | null>(null)
-  const intakeReconnectStarted = useRef(false)
-  const [intakeProgress, setIntakeProgress] = useState(0)
-  const [intakeProgressStage, setIntakeProgressStage] = useState('')
-  const [intakeProgressMessage, setIntakeProgressMessage] = useState('')
-  const [intakeProgressFilename, setIntakeProgressFilename] = useState('')
-  const [intakeLiveAnalysis, setIntakeLiveAnalysis] = useState<IntakeAnalysis | null>(null)
-  const [intakeCompletedFiles, setIntakeCompletedFiles] = useState<string[]>([])
-  const [intakeFileProgress, setIntakeFileProgress] = useState<Record<string, IntakeFileProgressState>>({})
-  const [intakeCheckpointStates, setIntakeCheckpointStates] = useState<Record<string, IntakeFileCheckpointState>>({})
-  const [intakeCheckpointBusy, setIntakeCheckpointBusy] = useState(false)
-  const [intakeCheckpointError, setIntakeCheckpointError] = useState('')
-  const [intakeProcessFiles, setIntakeProcessFiles] = useState<Record<string, boolean>>({})
-  const [intakeForceReprocess, setIntakeForceReprocess] = useState(false)
-  const intakeCheckpointRequestId = useRef(0)
-  const [intakeElapsed, setIntakeElapsed] = useState(0)
-  const [intakeMessage, setIntakeMessage] = useState('')
-  const [extractionEngine, setExtractionEngine] = useState<ExtractionEngine>('ocr')
+  const [step, setStep] = useState<IntakeStep>('upload')
+  const [reachedStep, setReachedStep] = useState<IntakeStep>('upload')
+  const [files, setFiles] = useState<IntakeFile[]>([])
+  const previewUrls = useRef<string[]>([])
+  const [reviewPreviews, setReviewPreviews] = useState<Record<string, string>>({})
+  const [serverInspections, setServerInspections] = useState<Record<string, IntakeInspection>>({})
+  const [inspectionLoading, setInspectionLoading] = useState(false)
+  const [inspectionError, setInspectionError] = useState('')
+  // Only what the operator chose; everything else follows the inspection suggestion.
+  const [chosenClassifications, setChosenClassifications] = useState<Record<string, IntakeClassification>>({})
+  const [preview, setPreview] = useState<IntakePreview | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [identityReview, setIdentityReview] = useState<IdentityReviewCandidate[] | null>(null)
+  const abortController = useRef<AbortController | null>(null)
+  const runId = useRef<number | null>(null)
+  const reconnectStarted = useRef(false)
+  const [progress, setProgress] = useState({ percent: 0, stage: '', message: '', filename: '' })
+  const [liveAnalysis, setLiveAnalysis] = useState<IntakeAnalysis | null>(null)
+  const [completedFiles, setCompletedFiles] = useState<string[]>([])
+  const [fileProgress, setFileProgress] = useState<Record<string, IntakeFileProgressState>>({})
+  const [checkpointStates, setCheckpointStates] = useState<Record<string, FileCheckpoint>>({})
+  const [checkpointBusy, setCheckpointBusy] = useState(false)
+  const [checkpointError, setCheckpointError] = useState('')
+  const [processFiles, setProcessFiles] = useState<Record<string, boolean>>({})
+  const [forceReprocess, setForceReprocess] = useState(false)
+  const checkpointRequestId = useRef(0)
+  const [elapsed, setElapsed] = useState(0)
+  const [message, setMessage] = useState('')
+  const [engine, setEngine] = useState<ExtractionEngine>('ocr')
   const [claudeStatus, setClaudeStatus] = useState<ClaudeEngineStatus | null>(null)
-  const [claudeAnonymizationPreview, setClaudeAnonymizationPreview] = useState<ClaudeAnonymizationPreview | null>(null)
+  const [anonymizationPreview, setAnonymizationPreview] = useState<ClaudeAnonymizationPreview | null>(null)
   // Identity pre-filled by the backend's local OCR of the original EyeSuite (locked until the operator unlocks it). Never sent to Claude.
-  const [claudeIdentity, setClaudeIdentity] = useState({ fullName: '', birthDate: '' })
-  const [claudeIdentityLocked, setClaudeIdentityLocked] = useState(false)
-  const [claudeIdentityStatus, setClaudeIdentityStatus] = useState<'idle' | 'reading' | 'read' | 'failed'>('idle')
-  const claudeIdentityTyped = claudeIdentity.fullName.trim() !== '' || claudeIdentity.birthDate !== ''
-  const claudeIdentityComplete = !claudeIdentityTyped || (claudeIdentity.fullName.trim() !== '' && /^\d{4}-\d{2}-\d{2}$/.test(claudeIdentity.birthDate))
+  const [identity, setIdentityState] = useState({ fullName: '', birthDate: '' })
+  const [identityLocked, setIdentityLocked] = useState(false)
+  const [identityStatus, setIdentityStatus] = useState<'idle' | 'reading' | 'read' | 'failed'>('idle')
+  const [identityError, setIdentityError] = useState('')
+  const identityTyped = identity.fullName.trim() !== '' || identity.birthDate !== ''
+  const identityComplete = !identityTyped || (identity.fullName.trim() !== '' && /^\d{4}-\d{2}-\d{2}$/.test(identity.birthDate))
+
+  const inspections = Object.fromEntries(files.map((file) => [file.sha256, serverInspections[file.sha256] ?? localInspection(file)]))
+  const classifications = Object.fromEntries(files.map(({ sha256 }) => [sha256, chosenClassifications[sha256] ?? suggestedClassification(inspections[sha256])]))
+  const completeClassifications = Object.values(classifications).filter(isComplete)
+  const classificationComplete = files.length > 0 && completeClassifications.length === files.length
+  // String key: the server re-sends identical classifications after inspecting the PDFs; that must not restart the OCR or the checkpoint lookup.
+  const classificationsKey = JSON.stringify(completeClassifications)
 
   useEffect(() => {
     if (!API_URL) return
-    fetch(`${API_URL}/api/intakes/engines`)
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const body = await response.json() as { claude?: ClaudeEngineStatus }
-        setClaudeStatus(body.claude ?? { available: false, reason: 'resposta sem o motor claude' })
-      })
+    request<{ claude?: ClaudeEngineStatus }>('/api/intakes/engines', undefined, 'não foi possível consultar /api/intakes/engines')
+      .then((body) => setClaudeStatus(body.claude ?? { available: false, reason: 'resposta sem o motor claude' }))
       .catch((error: unknown) => setClaudeStatus({
         available: false,
-        reason: `não foi possível consultar /api/intakes/engines (${error instanceof Error ? error.message : String(error)})`,
+        reason: error instanceof ApiError ? error.message : `não foi possível consultar /api/intakes/engines (${error instanceof Error ? error.message : String(error)})`,
       }))
   }, [])
 
   useEffect(() => {
-    if (extractionEngine === 'ocr') setClaudeAnonymizationPreview(null)
-  }, [extractionEngine])
+    if (engine === 'ocr') setAnonymizationPreview(null)
+  }, [engine])
 
-  const intakeClassificationComplete = intakeFiles.length > 0 && Object.values(intakeClassifications)
-    .filter((item) => item.examType && item.eye).length === intakeFiles.length
-
-  // String key: the server re-sends identical classifications after inspecting the PDFs; that must not restart the OCR.
-  const claudeIdentityClassifications = JSON.stringify(Object.values(intakeClassifications).filter((item) => item.examType && item.eye))
+  // The server also reads PDF content, which can take a while: the filename classification shows meanwhile.
   useEffect(() => {
-    if (extractionEngine !== 'claude' || !claudeStatus?.available || !intakeClassificationComplete || !API_URL) return
+    if (!files.length || !API_URL) return
     const controller = new AbortController()
     const body = new FormData()
-    intakeFiles.forEach((file) => body.append('files', file))
-    body.append('engine', 'claude')
-    body.append('classifications', claudeIdentityClassifications)
-    setClaudeIdentityStatus('reading')
-    fetch(`${API_URL}/api/intakes/analyze?phase=identity`, { method: 'POST', body, signal: controller.signal })
-      .then(async (response) => {
-        const result = await response.json() as { fullName?: string; birthDate?: string; error?: string }
-        if (!response.ok || !result.fullName || !result.birthDate) throw new Error(result.error)
-        setClaudeIdentity({ fullName: result.fullName, birthDate: result.birthDate })
-        setClaudeIdentityLocked(true)
-        setClaudeIdentityStatus('read')
-      })
-      .catch(() => {
+    files.forEach(({ file }) => body.append('files', file))
+    setInspectionLoading(true)
+    setInspectionError('')
+    request<{ files: IntakeInspection[] }>('/api/intakes/inspect', { method: 'POST', body, signal: controller.signal }, 'Não foi possível inspecionar os arquivos')
+      .then((payload) => setServerInspections((current) => ({ ...current, ...Object.fromEntries(payload.files.map((item) => [item.sha256, item])) })))
+      .catch((error: unknown) => {
         if (controller.signal.aborted) return
-        setClaudeIdentityLocked(false)
-        setClaudeIdentityStatus('failed')
+        setInspectionError(error instanceof Error ? error.message : 'Falha na inspeção.')
+      })
+      .finally(() => setInspectionLoading(false))
+    return () => controller.abort()
+  }, [files])
+
+  useEffect(() => {
+    if (engine !== 'claude' || !claudeStatus?.available || !classificationComplete || !API_URL) return
+    const controller = new AbortController()
+    const body = new FormData()
+    files.forEach(({ file }) => body.append('files', file))
+    body.append('engine', 'claude')
+    body.append('classifications', classificationsKey)
+    setIdentityStatus('reading')
+    setIdentityError('')
+    request<ClaudeIdentityResponse>('/api/intakes/analyze?phase=identity', { method: 'POST', body, signal: controller.signal }, 'Falha na leitura local da identidade')
+      .then((result) => {
+        if (!result.fullName || !result.birthDate) throw new Error('O OCR local leu o EyeSuite, mas não encontrou nome e data de nascimento completos.')
+        setIdentityState({ fullName: result.fullName, birthDate: result.birthDate })
+        setIdentityLocked(true)
+        setIdentityStatus('read')
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return
+        setIdentityLocked(false)
+        setIdentityStatus('failed')
+        setIdentityError(error instanceof Error ? error.message : 'Falha na leitura local da identidade.')
       })
     return () => controller.abort()
-  }, [extractionEngine, claudeStatus?.available, intakeFiles, claudeIdentityClassifications, intakeClassificationComplete])
+  }, [engine, claudeStatus?.available, files, classificationsKey, classificationComplete])
 
-  function goToIntakeStep(step: number) {
-    setIntakeWorkflowStep(step)
-    setIntakeReachedStep((current) => Math.max(current, step))
+  function goToStep(next: IntakeStep) {
+    setStep(next)
+    setReachedStep((current) => (isStepAfter(next, current) ? next : current))
   }
 
   useEffect(() => {
-    if (!intakeBusy) return
-    const timer = window.setInterval(() => setIntakeElapsed((elapsed) => elapsed + 1), 1000)
+    if (!busy) return
+    const timer = window.setInterval(() => setElapsed((value) => value + 1), 1000)
     return () => window.clearInterval(timer)
-  }, [intakeBusy])
+  }, [busy])
 
   useEffect(() => {
-    const requestId = intakeCheckpointRequestId.current + 1
-    intakeCheckpointRequestId.current = requestId
-    setIntakeForceReprocess(false)
-    setIntakeProcessFiles({})
-    setIntakeCheckpointError('')
+    const requestId = checkpointRequestId.current + 1
+    checkpointRequestId.current = requestId
+    setForceReprocess(false)
+    setProcessFiles({})
+    setCheckpointError('')
 
-    if (!intakeFiles.length || !intakeClassificationComplete || !API_URL) {
-      setIntakeCheckpointStates({})
-      setIntakeCheckpointBusy(false)
+    if (!files.length || !classificationComplete || !API_URL) {
+      setCheckpointStates({})
+      setCheckpointBusy(false)
       return
     }
 
     const controller = new AbortController()
-    setIntakeCheckpointBusy(true)
-
-    void inspectIntakeFileCheckpoints(intakeFiles, controller.signal)
+    setCheckpointBusy(true)
+    inspectIntakeFileCheckpoints(files, JSON.parse(classificationsKey) as IntakeClassification[], controller.signal)
       .then((states) => {
-        if (intakeCheckpointRequestId.current !== requestId) return
-        setIntakeCheckpointStates(states)
-        setIntakeProcessFiles(Object.fromEntries(
-          Object.entries(states).map(([key, state]) => [key, state.status !== 'processed']),
-        ))
+        if (checkpointRequestId.current !== requestId) return
+        setCheckpointStates(states)
+        setProcessFiles(Object.fromEntries(Object.entries(states).map(([sha256, state]) => [sha256, state.status !== 'processed'])))
       })
-      .catch((checkpointError) => {
-        if (controller.signal.aborted || intakeCheckpointRequestId.current !== requestId) return
-        setIntakeCheckpointStates({})
-        setIntakeCheckpointError(
-          checkpointError instanceof Error
-            ? checkpointError.message
-            : 'Não foi possível consultar o histórico dos arquivos.',
-        )
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || checkpointRequestId.current !== requestId) return
+        setCheckpointStates({})
+        setCheckpointError(error instanceof Error ? error.message : 'Não foi possível consultar o histórico dos arquivos.')
       })
       .finally(() => {
-        if (intakeCheckpointRequestId.current === requestId) setIntakeCheckpointBusy(false)
+        if (checkpointRequestId.current === requestId) setCheckpointBusy(false)
       })
-
     return () => controller.abort()
-  }, [intakeClassificationComplete, intakeFiles])
+  }, [classificationComplete, classificationsKey, files])
 
   // Analysis runs on the server even if this tab closes; its ID is kept here
   // so reopening the page reconnects to it.
-  function rememberRun(runId: number | null) {
-    intakeRunId.current = runId
+  function rememberRun(id: number | null) {
+    runId.current = id
     try {
-      if (runId === null) window.localStorage.removeItem(ACTIVE_RUN_KEY)
-      else window.localStorage.setItem(ACTIVE_RUN_KEY, String(runId))
+      if (id === null) window.localStorage.removeItem(ACTIVE_RUN_KEY)
+      else window.localStorage.setItem(ACTIVE_RUN_KEY, String(id))
     } catch { /* storage unavailable: no reconnect, the run still finishes */ }
   }
 
+  function startProgress(stage: string, progressMessage: string, percent: number, initialFiles: Record<string, IntakeFileProgressState>) {
+    setProgress({ percent, stage, message: progressMessage, filename: '' })
+    setFileProgress(initialFiles)
+  }
+
   async function readAnalysisResponse(response: Response): Promise<unknown> {
-    const contentType = response.headers.get('content-type') ?? ''
+    if (!isNdjson(response)) return readJson<unknown>(response, 'Falha na análise')
     let result: unknown = null
-
-    if (contentType.includes('application/x-ndjson')) {
-      if (!response.body) throw new Error('O backend não disponibilizou o stream de progresso.')
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-
-      const consumeLine = (line: string) => {
-        const trimmed = line.trim()
-        if (!trimmed) return
-        let event: IntakeStreamEvent
-        try {
-          event = JSON.parse(trimmed)
-        } catch {
-          throw new Error('O backend enviou um evento de progresso inválido.')
+    await readNdjson<StreamEvent>(response, (event) => {
+      if (event.filename) setProgress((current) => ({ ...current, filename: event.filename! }))
+      setFileProgress((current) => updateIntakeFileProgress(current, event))
+      switch (event.type) {
+        case STREAM_EVENT.run: {
+          const id = (event.payload as { runId?: unknown } | undefined)?.runId
+          if (typeof id === 'number') rememberRun(id)
+          break
         }
-        if (event.filename) setIntakeProgressFilename(event.filename)
-        setIntakeFileProgress((current) => updateIntakeFileProgress(current, event))
-        if (event.type === 'run') {
-          const runId = (event.payload as { runId?: unknown } | undefined)?.runId
-          if (typeof runId === 'number') rememberRun(runId)
-        } else if (event.type === 'progress') {
-          if (typeof event.percent === 'number') setIntakeProgress(Math.max(0, Math.min(100, Math.round(event.percent))))
-          if (event.stage) setIntakeProgressStage(event.stage)
-          if (event.message) setIntakeProgressMessage(event.message)
-        } else if (event.type === 'partial') {
-          if (event.payload && typeof event.payload === 'object' && 'exams' in event.payload) setIntakeLiveAnalysis(event.payload as IntakeAnalysis)
-          if (event.filename) setIntakeCompletedFiles((current) => current.includes(event.filename!) ? current : [...current, event.filename!])
-        } else if (event.type === 'error') {
+        case STREAM_EVENT.progress:
+          setProgress((current) => ({
+            ...current,
+            percent: typeof event.percent === 'number' ? clampPercent(event.percent) : current.percent,
+            stage: event.stage || current.stage,
+            message: event.message || current.message,
+          }))
+          break
+        case STREAM_EVENT.partial:
+          if (event.payload && typeof event.payload === 'object' && 'exams' in event.payload) setLiveAnalysis(event.payload as IntakeAnalysis)
+          if (event.filename) setCompletedFiles((current) => current.includes(event.filename!) ? current : [...current, event.filename!])
+          break
+        case STREAM_EVENT.error:
           throw new Error(event.message || `Falha na análise${event.status ? ` (HTTP ${event.status})` : ''}`)
-        } else if (event.type === 'result') {
+        case STREAM_EVENT.result:
           result = event.payload
-        }
       }
-
-      while (true) {
-        const { value, done } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-        lines.forEach(consumeLine)
-      }
-      buffer += decoder.decode()
-      if (buffer.trim()) consumeLine(buffer)
-      return result
-    }
-
-    const responseText = await response.text()
-    try {
-      result = responseText ? JSON.parse(responseText) : null
-    } catch {
-      if (!response.ok) throw new Error(`Falha na análise (HTTP ${response.status}): ${responseText.slice(0, 300) || 'o servidor não retornou detalhes'}`)
-    }
-    if (!response.ok) {
-      const errorMessage = result && typeof result === 'object' && 'error' in result && typeof result.error === 'string'
-        ? result.error
-        : `Falha na análise (HTTP ${response.status})`
-      throw new Error(errorMessage)
-    }
+    })
     return result
   }
 
-  async function followAnalysis(request: (signal: AbortSignal) => Promise<Response>) {
+  async function followAnalysis(open: (signal: AbortSignal) => Promise<Response>) {
     const controller = new AbortController()
-    intakeAbortController.current = controller
-    setIntakeBusy(true)
-    goToIntakeStep(extractionEngine === 'claude' ? 5 : 4)
-    setIntakeLiveAnalysis(null)
-    setIntakeCompletedFiles([])
-    setIntakeElapsed(0)
-    setIntakeMessage('')
+    abortController.current = controller
+    setBusy(true)
+    goToStep('analyze')
+    setLiveAnalysis(null)
+    setCompletedFiles([])
+    setElapsed(0)
+    setMessage('')
 
     try {
-      const result = await readAnalysisResponse(await request(controller.signal))
+      const result = await readAnalysisResponse(await open(controller.signal))
       if (!isIntakePreview(result)) throw new Error('A API de análise está desatualizada. Reinicie o backend e tente novamente.')
       rememberRun(null)
-      setIntakeProgress(100)
-      setIntakeProgressStage('complete')
-      setIntakeProgressMessage('Análise concluída')
-      setIntakePreview(result)
-      setIntakeFiles([])
+      setProgress((current) => ({ ...current, percent: 100, stage: 'complete', message: 'Análise concluída' }))
+      setPreview(result)
+      setReviewPreviews(Object.fromEntries(files.map((file) => [file.sha256, file.previewUrl])))
+      setFiles([])
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         rememberRun(null)
-        setIntakeProgressStage('cancelled')
-        setIntakeProgressMessage('Análise cancelada')
-        setIntakeMessage('Análise cancelada. Os resultados já processados foram preservados.')
+        setProgress((current) => ({ ...current, stage: 'cancelled', message: 'Análise cancelada' }))
+        setMessage('Análise cancelada. Os resultados já processados foram preservados.')
       } else if (error instanceof TypeError) {
         // Connection lost: the run may still be going; the saved ID reconnects on reload.
-        setIntakeMessage(`NetworkError: não foi possível conectar ao backend em ${API_URL}. Verifique se o backend está ativo e recarregue a página.`)
+        setMessage(`NetworkError: não foi possível conectar ao backend em ${API_URL}. Verifique se o backend está ativo e recarregue a página.`)
       } else {
         rememberRun(null)
-        setIntakeMessage(error instanceof Error ? error.message : 'Não foi possível analisar os arquivos.')
+        setMessage(error instanceof Error ? error.message : 'Não foi possível analisar os arquivos.')
       }
     } finally {
-      if (intakeAbortController.current === controller) intakeAbortController.current = null
-      setIntakeBusy(false)
+      if (abortController.current === controller) abortController.current = null
+      setBusy(false)
     }
   }
 
-  async function analyzeIntake() {
-    if (!intakeFiles.length) return
+  async function analyze() {
+    if (!files.length) return
 
-    if (!intakeClassificationComplete) {
-      setIntakeMessage('Confirme o tipo e o olho de cada arquivo antes de analisar.')
+    if (!classificationComplete) {
+      setMessage('Confirme o tipo e o olho de cada arquivo antes de analisar.')
       return
     }
     if (!API_URL) {
-      setIntakeMessage('VITE_API_URL não está configurada no .env. Exemplo local: VITE_API_URL=http://localhost:3000')
+      setMessage('VITE_API_URL não está configurada no .env. Exemplo local: VITE_API_URL=http://localhost:3000')
+      return
+    }
+    if (engine === 'claude' && !claudeStatus?.available) {
+      setMessage(`Claude Vision indisponível: ${claudeStatus?.reason ?? 'configuração não verificada'}`)
+      return
+    }
+    if (engine === 'claude' && !identityComplete) {
+      setMessage('Claude Vision: preencha nome e data de nascimento juntos, ou deixe ambos vazios para leitura local do EyeSuite.')
       return
     }
 
-    if (extractionEngine === 'claude' && !claudeStatus?.available) {
-      setIntakeMessage(`Claude Vision indisponível: ${claudeStatus?.reason ?? 'configuração não verificada'}`)
-      return
-    }
-    if (extractionEngine === 'claude' && !claudeIdentityComplete) {
-      setIntakeMessage('Claude Vision: preencha nome e data de nascimento juntos, ou deixe ambos vazios para leitura local do EyeSuite.')
-      return
-    }
-
-    setIntakeProgress(1)
-    setIntakeProgressStage('upload')
-    setIntakeProgressMessage('Enviando documentos')
-    setIntakeProgressFilename('')
-    setIntakeFileProgress(createInitialIntakeFileProgress(intakeFiles))
+    startProgress('upload', 'Enviando documentos', 1, createInitialIntakeFileProgress(files.map(({ file }) => file.name)))
 
     const body = new FormData()
-    intakeFiles.forEach((file) => body.append('files', file))
-    body.append('engine', extractionEngine)
-    if (extractionEngine === 'claude') {
-      body.append('patientName', claudeIdentity.fullName.trim())
-      body.append('patientBirthDate', claudeIdentity.birthDate)
-      if (claudeAnonymizationPreview) body.append('anonymizationToken', claudeAnonymizationPreview.token)
+    files.forEach(({ file }) => body.append('files', file))
+    body.append('engine', engine)
+    if (engine === 'claude') {
+      body.append('patientName', identity.fullName.trim())
+      body.append('patientBirthDate', identity.birthDate)
+      if (anonymizationPreview) body.append('anonymizationToken', anonymizationPreview.token)
     }
-    body.append('classifications', JSON.stringify(Object.values(intakeClassifications).filter((item) => item.examType && item.eye)))
-    body.append('processFiles', JSON.stringify(
-      intakeFiles
-        .filter((file) => intakeProcessFiles[intakeFileCheckpointKey(file)])
-        .map((file) => intakeCheckpointStates[intakeFileCheckpointKey(file)]?.sha256)
-        .filter((sha256): sha256 is string => Boolean(sha256)),
-    ))
+    body.append('classifications', JSON.stringify(completeClassifications))
+    // Only the processed files the operator left unticked may reuse their stored result; the backend extracts everything else.
+    body.append('reuseFiles', JSON.stringify(files.filter(({ sha256 }) => checkpointStates[sha256]?.status === 'processed' && processFiles[sha256] === false).map(({ sha256 }) => sha256)))
 
-    if (extractionEngine === 'claude' && !claudeAnonymizationPreview) {
-      setIntakeBusy(true)
-      goToIntakeStep(4)
+    if (engine === 'claude' && !anonymizationPreview) {
+      setBusy(true)
+      goToStep('anonymize')
       try {
         const response = await fetch(`${API_URL}/api/intakes/analyze?phase=anonymize&stream=1`, { method: 'POST', headers: { Accept: 'application/x-ndjson' }, body })
         const result = await readAnalysisResponse(response) as ClaudeAnonymizationPreview | null
         if (!result?.token || !Array.isArray(result.files)) throw new Error('Não foi possível gerar a conferência de anonimização.')
-        setClaudeAnonymizationPreview(result)
-        setIntakeProgress(100)
-        setIntakeProgressStage('anonymization_review')
-        setIntakeProgressMessage('Anonimização pronta para conferência')
-        setIntakeMessage('Confira todos os documentos anonimizados. O Claude Vision só será chamado após sua confirmação.')
+        setAnonymizationPreview(result)
+        setProgress((current) => ({ ...current, percent: 100, stage: 'anonymization_review', message: 'Anonimização pronta para conferência' }))
+        setMessage('Confira todos os documentos anonimizados. O Claude Vision só será chamado após sua confirmação.')
       } catch (error) {
-        setIntakeMessage(error instanceof Error ? error.message : 'Não foi possível anonimizar os documentos.')
+        setMessage(error instanceof Error ? error.message : 'Não foi possível anonimizar os documentos.')
       } finally {
-        setIntakeBusy(false)
+        setBusy(false)
       }
       return
     }
 
-    await followAnalysis((signal) => fetch(`${API_URL}/api/intakes/analyze?stream=1${intakeForceReprocess ? '&force=1' : ''}`, {
+    await followAnalysis((signal) => fetch(`${API_URL}/api/intakes/analyze?stream=1${forceReprocess ? '&force=1' : ''}`, {
       method: 'POST',
       headers: { Accept: 'application/x-ndjson' },
       signal,
@@ -347,167 +340,150 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
   }
 
   useEffect(() => {
-    if (!API_URL || intakeReconnectStarted.current) return
-    intakeReconnectStarted.current = true
+    if (!API_URL || reconnectStarted.current) return
+    reconnectStarted.current = true
     let savedRun: string | null = null
     try {
       savedRun = window.localStorage.getItem(ACTIVE_RUN_KEY)
     } catch { /* storage unavailable */ }
-    const runId = Number(savedRun)
-    if (!savedRun || !Number.isInteger(runId)) return
+    const id = Number(savedRun)
+    if (!savedRun || !Number.isInteger(id)) return
 
-    intakeRunId.current = runId
-    setIntakeProgress(0)
-    setIntakeProgressStage('reconnect')
-    setIntakeProgressMessage('Reconectando à análise em andamento')
-    setIntakeProgressFilename('')
-    setIntakeFileProgress({})
-    void followAnalysis((signal) => fetch(`${API_URL}/api/intakes/runs/${runId}/stream`, {
-      headers: { Accept: 'application/x-ndjson' },
-      signal,
-    }))
+    runId.current = id
+    startProgress('reconnect', 'Reconectando à análise em andamento', 0, {})
+    void followAnalysis((signal) => fetch(`${API_URL}/api/intakes/runs/${id}/stream`, { headers: { Accept: 'application/x-ndjson' }, signal }))
+    // Once, on mount: reconnects to a run a previous page load left going.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  function abortIntakeAnalysis() {
-    const controller = intakeAbortController.current
+  function abort() {
+    const controller = abortController.current
     if (!controller || controller.signal.aborted) return
-    setIntakeProgressMessage('Cancelando análise…')
+    setProgress((current) => ({ ...current, message: 'Cancelando análise…' }))
     // Closing the connection no longer stops the server: ask it to stop.
-    if (intakeRunId.current !== null) {
-      void fetch(`${API_URL}/api/intakes/runs/${intakeRunId.current}/cancel`, { method: 'POST' }).catch(() => undefined)
+    if (runId.current !== null) {
+      request(`/api/intakes/runs/${runId.current}/cancel`, { method: 'POST' }).catch(() => undefined)
     }
     controller.abort()
   }
 
-  function replaceIntakeFiles(files: File[]) {
-    if (files.length > 0) goToIntakeStep(2)
-    setIntakeClassifications({})
-    setClaudeAnonymizationPreview(null)
-    setIntakeFiles((current) => {
-      const merged = [...current]
-      files.forEach((file) => {
-        if (!merged.some((existing) => existing.name === file.name && existing.size === file.size && existing.lastModified === file.lastModified)) merged.push(file)
-      })
-      return merged
-    })
-    setIntakeLocalPreviews((current) => {
-      const next = { ...current }
-      files.forEach((file) => { if (!next[file.name]) next[file.name] = URL.createObjectURL(file) })
-      return next
-    })
+  // Best-effort: the backend's TTL cleanup removes any draft this fails to delete.
+  async function deleteDraft() {
+    if (!preview) return
+    await request(`/api/intakes/${encodeURIComponent(preview.intakeId)}`, { method: 'DELETE' })
+      .catch((error: unknown) => console.warn('Rascunho não removido; a limpeza por TTL do backend o removerá.', error))
   }
 
-  async function deleteDraft(preview: IntakePreview | null) {
-    if (!preview) return true
-    try {
-      return (await fetch(`${API_URL}/api/intakes/${encodeURIComponent(preview.intakeId)}`, { method: 'DELETE' })).ok
-    } catch {
-      return false
+  /** New files replace the analysed draft; byte-identical files (same sha256) are added once. */
+  async function selectFiles(selected: File[]) {
+    void deleteDraft()
+    setPreview(null)
+    setMessage('')
+    if (selected.length > 0) goToStep('documents')
+    setChosenClassifications({})
+    setAnonymizationPreview(null)
+    const added: IntakeFile[] = []
+    // Sequential on purpose: one large ArrayBuffer in memory at a time.
+    for (const file of selected) {
+      const sha256 = await calculateFileSHA256(file)
+      if (files.some((item) => item.sha256 === sha256) || added.some((item) => item.sha256 === sha256)) continue
+      const previewUrl = URL.createObjectURL(file)
+      previewUrls.current.push(previewUrl)
+      added.push({ file, sha256, previewUrl })
     }
+    setFiles((current) => [...current, ...added.filter((item) => !current.some((existing) => existing.sha256 === item.sha256))])
   }
 
-  async function confirmIntake(identityDecision?: { action: 'existing'; caseId: string } | { action: 'new' }) {
-    if (!intakePreview) return
-    setIntakeBusy(true)
-    setIntakeMessage('')
+  function removeFile(sha256: string) {
+    void deleteDraft()
+    setFiles((current) => current.filter((item) => item.sha256 !== sha256))
+    setPreview(null)
+  }
+
+  function setClassification(sha256: string, change: Partial<Pick<IntakeClassification, 'examType' | 'eye'>>) {
+    setChosenClassifications((current) => ({ ...current, [sha256]: { ...classifications[sha256], ...change } }))
+  }
+
+  function resetIntake() {
+    setFiles([])
+    setChosenClassifications({})
+    setReachedStep('upload')
+    previewUrls.current.forEach((url) => URL.revokeObjectURL(url))
+    previewUrls.current = []
+    setReviewPreviews({})
+    setPreview(null)
+    setAnonymizationPreview(null)
+  }
+
+  async function confirm(identityDecision?: IdentityDecision) {
+    if (!preview) return
+    setBusy(true)
+    setMessage('')
     try {
-      const response = await fetch(`${API_URL}/api/intakes/confirm`, {
+      const result = await request<{ caseId: string; analysisKey?: string }>('/api/intakes/confirm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ intakeId: intakePreview.intakeId, identityDecision }),
-      })
-      const result = await response.json()
-      if (response.status === 409 && result.error === 'identity_review_required') {
-        setIdentityReview(result.candidates ?? [])
+        body: JSON.stringify({ intakeId: preview.intakeId, identityDecision }),
+      }, 'Falha ao salvar o caso')
+      setIdentityReview(null)
+      onCaseConfirmed({ caseId: result.caseId, patientName: preview.analysis.patient?.full_name || 'Paciente não identificado', analysisKey: result.analysisKey })
+      resetIntake()
+    } catch (error) {
+      const body = error instanceof ApiError ? error.body as { error?: string; candidates?: IdentityReviewCandidate[] } | null : null
+      if (error instanceof ApiError && error.status === 409 && body?.error === 'identity_review_required') {
+        setIdentityReview(body.candidates ?? [])
         return
       }
       setIdentityReview(null)
-      if (!response.ok) throw new Error(result.error ?? 'Falha ao salvar o caso')
-      onCaseConfirmed({ caseId: result.caseId, patientName: intakePreview.analysis.patient?.full_name || 'Paciente não identificado', analysisKey: result.analysisKey })
-      setIntakeFiles([])
-      setIntakeClassifications({})
-      setIntakeReachedStep(1)
-      setIntakeLocalPreviews((current) => {
-        Object.values(current).forEach((url) => URL.revokeObjectURL(url))
-        return {}
-      })
-      setIntakePreview(null)
-      setClaudeAnonymizationPreview(null)
-    } catch (error) {
-      setIntakeMessage(error instanceof Error ? error.message : 'Não foi possível salvar o caso.')
+      setMessage(error instanceof Error ? error.message : 'Não foi possível salvar o caso.')
     } finally {
-      setIntakeBusy(false)
+      setBusy(false)
     }
-  }
-
-  async function discardIntake() {
-    setIntakeBusy(true)
-    if (await deleteDraft(intakePreview)) {
-      setIntakeFiles([])
-      setIntakeClassifications({})
-      setIntakeReachedStep(1)
-      setIntakeLocalPreviews((current) => {
-        Object.values(current).forEach((url) => URL.revokeObjectURL(url))
-        return {}
-      })
-      setIntakePreview(null)
-      setClaudeAnonymizationPreview(null)
-      setIntakeMessage('Rascunho descartado do storage.')
-    } else {
-      setIntakeMessage('Não foi possível descartar o rascunho. Tente novamente.')
-    }
-    setIntakeBusy(false)
   }
 
   return {
-    claudeIdentity,
-    claudeIdentityComplete,
-    claudeIdentityLocked,
-    claudeIdentityStatus,
-    setClaudeIdentityLocked,
-    claudeStatus,
-    claudeAnonymizationPreview,
-    extractionEngine,
-    setClaudeIdentity,
-    setExtractionEngine,
-    intakeAbortController,
-    intakeBusy,
+    step,
+    reachedStep,
+    files,
+    inspections,
+    inspectionLoading,
+    inspectionError,
+    classifications,
+    classificationComplete,
+    reviewPreviews,
+    preview,
+    busy,
     identityReview,
-    intakeCheckpointBusy,
-    intakeCheckpointError,
-    intakeCheckpointStates,
-    intakeClassificationComplete,
-    intakeClassifications,
-    intakeCompletedFiles,
-    intakeElapsed,
-    intakeFileProgress,
-    intakeFiles,
-    intakeForceReprocess,
-    intakeLiveAnalysis,
-    intakeLocalPreviews,
-    intakeMessage,
-    intakePreview,
-    intakeProcessFiles,
-    intakeProgress,
-    intakeProgressFilename,
-    intakeProgressMessage,
-    intakeProgressStage,
-    intakeReachedStep,
-    intakeWorkflowStep,
-    analyzeIntake,
-    abortIntakeAnalysis,
-    confirmIntake,
-    deleteDraft,
-    discardIntake,
-    goToIntakeStep,
-    replaceIntakeFiles,
-    setIntakeFiles,
-    setIntakeMessage,
-    setIntakePreview,
-    setIntakeClassifications,
-    setIntakeForceReprocess,
-    setIntakeProcessFiles,
+    checkpointBusy,
+    checkpointError,
+    checkpointStates,
+    processFiles,
+    forceReprocess,
+    progress,
+    liveAnalysis,
+    completedFiles,
+    fileProgress,
+    elapsed,
+    message,
+    engine,
+    claudeStatus,
+    anonymizationPreview,
+    identity,
+    identityLocked,
+    identityStatus,
+    identityError,
+    identityComplete,
+    goToStep,
+    selectFiles,
+    removeFile,
+    setClassification,
+    setProcessFile: (sha256: string, value: boolean) => setProcessFiles((current) => ({ ...current, [sha256]: value })),
+    setForceReprocess,
+    setEngine,
+    setIdentity: (change: Partial<typeof identity>) => setIdentityState((current) => ({ ...current, ...change })),
+    unlockIdentity: () => setIdentityLocked(false),
+    analyze,
+    abort,
+    confirm,
   }
 }
-

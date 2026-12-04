@@ -55,7 +55,7 @@ func TestHasCompleteOpticalBiometry(t *testing.T) {
 		{[]UploadedFile{f("pentacam_corneal_tomography", "OD"), f("pentacam_corneal_tomography", "OS")}, false},
 		{[]UploadedFile{f("iol_calculation", "OD")}, false},
 		{[]UploadedFile{f("iol_calculation", "AO")}, true},
-		{[]UploadedFile{f("EYESUITE", "OD"), f("EYESUITE", "OS")}, true},
+		{[]UploadedFile{f("iol_calculation", "OD"), f("iol_calculation", "OS")}, true},
 	}
 	for i, c := range cases {
 		if got := hasCompleteOpticalBiometry(c.files); got != c.want {

@@ -38,14 +38,11 @@ docker compose up -d
 
 Por padrão, os arquivos confirmados são armazenados no bucket local `refratia`.
 
-O backend usa a interface `fileStorage` e pode alternar entre adapters S3-compatíveis:
-
-```env
-FILE_STORAGE_DRIVER=minio
-```
-
-Para usar Garage, defina `FILE_STORAGE_DRIVER=garage` e configure o endpoint
-correspondente em `GARAGE_S3_API_URL` (ou nas variáveis `FILE_STORAGE_*`).
+O backend fala com qualquer endpoint S3-compatível (MinIO, Garage, Tigris). O
+endpoint é a primeira variável definida entre `FILE_STORAGE_ENDPOINT_URL`,
+`AWS_ENDPOINT_URL_S3` e `GARAGE_S3_API_URL`; as URLs assinadas para o
+navegador usam `FILE_STORAGE_PUBLIC_ENDPOINT_URL`, `AWS_PUBLIC_ENDPOINT_URL_S3`
+ou `GARAGE_S3_PUBLIC_API_URL` (senão o endpoint interno).
 
 Para rodar o backend local contra o Tigris de produção, configure no `.env` os
 mesmos valores de storage usados pelo backend publicado:

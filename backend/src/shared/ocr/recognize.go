@@ -2,14 +2,11 @@ package ocr
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"os/exec"
 	"strconv"
-	"strings"
 	"time"
 
 	"refratia/backend/src/shared/profiling"
+	"refratia/backend/src/shared/subprocess"
 )
 
 // tsvHeader is the first line the tesseract CLI prints for `tsv` output.
@@ -39,36 +36,16 @@ func Recognize(executionContext context.Context, pngData []byte, psm int, whitel
 // recognizeWithCLI is the process-per-call path: the !cgo build uses it, and
 // the cgo build's tests compare the resident engine against it.
 func recognizeWithCLI(executionContext context.Context, pngData []byte, psm int, whitelist string, tsv bool) (string, error) {
-	inputFile, createError := os.CreateTemp("", "refratia-ocr-*.png")
-	if createError != nil {
-		return "", createError
-	}
-	inputPath := inputFile.Name()
-	defer os.Remove(inputPath)
-	if _, writeError := inputFile.Write(pngData); writeError != nil {
-		inputFile.Close()
-		return "", writeError
-	}
-	if closeError := inputFile.Close(); closeError != nil {
-		return "", closeError
-	}
-
-	arguments := []string{inputPath, "stdout", "--psm", strconv.Itoa(psm)}
-	if whitelist != "" {
-		arguments = append(arguments, "-c", "tessedit_char_whitelist="+whitelist)
-	}
-	if tsv {
-		arguments = append(arguments, "tsv")
-	}
 	span := profiling.Start(executionContext, "proc.tesseract").Set("site", "ocr.cli")
-	command := exec.CommandContext(executionContext, "tesseract", arguments...)
-	output, runError := command.Output()
-	span.EndCmd(command, runError)
-	if runError != nil {
-		if exitError, isExitError := runError.(*exec.ExitError); isExitError && len(exitError.Stderr) > 0 {
-			return "", fmt.Errorf("tesseract: %s", strings.TrimSpace(string(exitError.Stderr)))
+	output, err := subprocess.RunOnFile(executionContext, span, pngData, "refratia-ocr-*.png", "tesseract", func(path string) []string {
+		arguments := []string{path, "stdout", "--psm", strconv.Itoa(psm)}
+		if whitelist != "" {
+			arguments = append(arguments, "-c", "tessedit_char_whitelist="+whitelist)
 		}
-		return "", fmt.Errorf("tesseract: %w", runError)
-	}
-	return string(output), nil
+		if tsv {
+			arguments = append(arguments, "tsv")
+		}
+		return arguments
+	})
+	return string(output), err
 }

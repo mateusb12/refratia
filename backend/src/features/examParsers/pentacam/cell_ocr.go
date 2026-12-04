@@ -14,13 +14,20 @@ import (
 	"strings"
 )
 
+// pentacamCellSpec is a fixed-box fallback for one value: a tight crop read
+// raw and binarized, each image under every PSM, the readings voted on.
 type pentacamCellSpec struct {
 	Key       string
 	Page      int
 	OCRRegion pentacamOCRRegion
-	Decimal   bool
-	Min       float64
-	Max       float64
+	// PSMs read the cell; nil means 7, 8 and 13.
+	PSMs []int
+	// Override replaces a value the region text already read.
+	Override bool
+	// SingleVote accepts one unambiguous reading. These crops are isolated
+	// and field-specific; on some Leptonica versions the printed value
+	// survives only one threshold/PSM combination.
+	SingleVote bool
 }
 
 func fillPentacamFocusedCells(
@@ -29,49 +36,48 @@ func fillPentacamFocusedCells(
 	values map[string]any,
 	layout pentacamPageLayout,
 	anchored map[string]anchoredValue,
-) {
+	regionFailure func(page int, err error, keys ...string) error,
+) error {
 	specs := []pentacamCellSpec{
-		{"k1_d", 4, pentacamOCRRegion{535, 1270, 180, 70}, true, 20, 70},
+		{Key: "k1_d", Page: 4, OCRRegion: pentacamOCRRegion{535, 1270, 180, 70}, Override: true},
 		// The Anéis Corneanos page repeats the labeled K1 value at a stable
 		// location. It prevents the anterior-cornea map from selecting the
 		// nearby 43.3 map annotation as K1.
-		{"k1_d", layout.z31, pentacamOCRRegion{500, 1800, 300, 140}, true, 20, 70},
-		{"k2_d", 4, pentacamOCRRegion{535, 1335, 180, 70}, true, 20, 70},
-		{"km_d", 4, pentacamOCRRegion{535, 1385, 155, 85}, true, 20, 70},
-		{"astigmatism_d", 4, pentacamOCRRegion{535, 1455, 180, 70}, true, 0, 15},
-		{"thinnest_um", layout.pachymetry, pentacamOCRRegion{1840, 1540, 200, 60}, false, 300, 1000},
+		{Key: "k1_d", Page: layout.z31, OCRRegion: pentacamOCRRegion{500, 1800, 300, 140}, Override: true},
+		{Key: "k2_d", Page: 4, OCRRegion: pentacamOCRRegion{535, 1335, 180, 70}},
+		{Key: "km_d", Page: 4, OCRRegion: pentacamOCRRegion{535, 1385, 155, 85}},
+		{Key: "astigmatism_d", Page: 4, OCRRegion: pentacamOCRRegion{535, 1455, 180, 70}},
+		{Key: "thinnest_um", Page: layout.pachymetry, OCRRegion: pentacamOCRRegion{1840, 1540, 200, 60}, Override: true, SingleVote: true},
 
 		// Página 9 — Topométrico / Estadiamento KC.
 		// Célula K Máx. (ant.), sem incluir as bordas horizontais.
-		{"kmax_d", layout.topometric, pentacamOCRRegion{335, 2250, 155, 55}, true, 20, 70},
+		{Key: "kmax_d", Page: layout.topometric, OCRRegion: pentacamOCRRegion{335, 2250, 155, 55}, PSMs: []int{7}},
 
 		// Índices: use células um pouco mais largas para tolerar o OCR do
-		// container sem misturar os valores vizinhos.
-		{"isv", layout.topometric, pentacamOCRRegion{790, 2200, 170, 100}, false, 0, 200},
-		{"iha", layout.topometric, pentacamOCRRegion{1000, 2200, 140, 100}, true, 0, 20},
-		{"iva", layout.topometric, pentacamOCRRegion{842, 2293, 52, 31}, true, 0, 5},
-		{"ihd", layout.topometric, pentacamOCRRegion{1000, 2260, 160, 90}, true, 0, 1},
-		{"ki", layout.topometric, pentacamOCRRegion{820, 2310, 180, 90}, true, 0, 5},
+		// container sem misturar os valores vizinhos. They are read with
+		// sparse-text PSMs.
+		{Key: "isv", Page: layout.topometric, OCRRegion: pentacamOCRRegion{790, 2200, 170, 100}},
+		{Key: "iha", Page: layout.topometric, OCRRegion: pentacamOCRRegion{1000, 2200, 140, 100}, PSMs: []int{11}, Override: true, SingleVote: true},
+		{Key: "iva", Page: layout.topometric, OCRRegion: pentacamOCRRegion{842, 2293, 52, 31}},
+		{Key: "ihd", Page: layout.topometric, OCRRegion: pentacamOCRRegion{1000, 2260, 160, 90}, PSMs: []int{11}},
+		{Key: "ki", Page: layout.topometric, OCRRegion: pentacamOCRRegion{820, 2310, 180, 90}, PSMs: []int{6, 11}},
 
-		{"z40_6mm_um", layout.z40, pentacamOCRRegion{2298, 2095, 62, 45}, true, -5, 5},
-		{"acd_internal_mm", layout.acd, pentacamOCRRegion{2250, 2400, 250, 150}, true, 0.5, 10},
+		{Key: "z40_6mm_um", Page: layout.z40, OCRRegion: pentacamOCRRegion{2298, 2095, 62, 45}, Override: true, SingleVote: true},
+		{Key: "acd_internal_mm", Page: layout.acd, OCRRegion: pentacamOCRRegion{2250, 2400, 250, 150}},
 
-		{"art_max", layout.badd, pentacamOCRRegion{1648, 1490, 42, 31}, false, 100, 1000},
-		{"z31_5mm_um", layout.z31, pentacamOCRRegion{1000, 1545, 180, 90}, true, -5, 5},
+		{Key: "art_max", Page: layout.badd, OCRRegion: pentacamOCRRegion{1648, 1490, 42, 31}},
+		{Key: "z31_5mm_um", Page: layout.z31, OCRRegion: pentacamOCRRegion{1000, 1545, 180, 90}, Override: true},
 	}
 
 	for _, spec := range specs {
 		if _, byAnchor := anchored[spec.Key]; byAnchor {
 			continue // read by its label; the fixed box is only a fallback
 		}
-		if blocked, present := values[spec.Key]; present && blocked == nil {
+		current, present := values[spec.Key]
+		if present && current == nil {
 			continue // conflicting readings: stay empty
 		}
-		_, hasExtractedDocumentValue := values[spec.Key]
-		focusedValueShouldOverride := spec.Key == "k1_d" ||
-			spec.Key == "thinnest_um" || spec.Key == "iha" ||
-			spec.Key == "z40_6mm_um" || spec.Key == "z31_5mm_um"
-		if hasExtractedDocumentValue && !focusedValueShouldOverride {
+		if present && !spec.Override {
 			continue
 		}
 
@@ -80,70 +86,79 @@ func fillPentacamFocusedCells(
 			continue
 		}
 
-		if value, ok := pentacamReadNumericCell(ctx, page, spec); ok {
+		value, ok, err := pentacamReadNumericCell(ctx, page, spec)
+		if err := regionFailure(spec.Page, err, spec.Key); err != nil {
+			return err
+		}
+		if ok {
 			values[spec.Key] = value
 		}
 	}
+	return nil
 }
 
+// pentacamReadNumericCell votes over the raw crop and four binarized 3x
+// upscales (the decimal point is tiny; digits are never reconstructed). It
+// returns an error only when no OCR call succeeded.
 func pentacamReadNumericCell(
 	ctx context.Context,
 	page []byte,
 	spec pentacamCellSpec,
-) (float64, bool) {
-	ocrRegion, err := cropPentacamFixedRegionToPNG(ctx, page, spec.OCRRegion)
+) (float64, bool, error) {
+	img, rect, err := pentacamRegion(ctx, page, spec.OCRRegion)
 	if err != nil {
-		return 0, false
+		return 0, false, err
+	}
+	raw, err := encodeRegionPNG(img, rect)
+	if err != nil {
+		return 0, false, err
 	}
 
-	ocrInputImages := [][]byte{ocrRegion}
-
-	// O ponto decimal dessas células é muito pequeno.
-	// Binarizamos com vários limiares, mas SEM reconstruir dígitos.
-	for _, threshold := range []uint8{130, 160, 190, 220} {
-		v, err := pentacamBinaryUpscale(ocrRegion, 3, threshold)
-		if err == nil {
-			ocrInputImages = append(ocrInputImages, v)
-		}
+	psms := spec.PSMs
+	if psms == nil {
+		psms = []int{7, 8, 13}
 	}
 
 	votes := map[string]int{}
 	values := map[string]float64{}
-
-	psms := []int{7, 8, 13}
-
-	// Fallback strategy only (fixed boxes). Short single-line cells vote with
-	// PSM 7; the index cells are read with sparse-text PSMs.
-	if spec.Key == "kmax_d" {
-		psms = []int{7}
-	}
-	if spec.Key == "iha" || spec.Key == "ihd" {
-		psms = []int{11}
-	}
-	if spec.Key == "ki" {
-		psms = []int{6, 11}
-	}
-
-	for _, img := range ocrInputImages {
-		for _, psm := range psms {
-			text, err := pentacamNumericOCR(ctx, img, psm)
-			if err != nil {
-				continue
-			}
-
-			// One normalizer for every cell: the field's printed format
-			// decides how a missing separator is restored; the sign is
-			// preserved; there are no per-field patches.
-			value, ok := pentacamNormalizeCell(text, spec)
-
-			if !ok {
-				continue
-			}
-
-			key := fmt.Sprintf("%.6f", value)
-			votes[key]++
-			values[key] = value
+	readings := 0
+	var failure error
+	vote := func(text string) {
+		readings++
+		value, ok := pentacamNormalizeCell(strings.TrimSpace(text), spec.Key)
+		if !ok {
+			return
 		}
+		key := fmt.Sprintf("%.6f", value)
+		votes[key]++
+		values[key] = value
+	}
+
+	for _, psm := range psms {
+		text, err := pentacamNumericOCR(ctx, raw, psm)
+		if err != nil {
+			failure = err
+			continue
+		}
+		vote(text)
+	}
+
+	var variants []ocr.Variant
+	for _, threshold := range []uint8{130, 160, 190, 220} {
+		for _, psm := range psms {
+			variants = append(variants, ocr.Variant{Scale: 3, Threshold: threshold, PSM: psm, Whitelist: pentacamNumericWhitelist})
+		}
+	}
+	ocr.ReadVariants(ctx, img, rect, variants, func(_ ocr.Variant, text string) bool {
+		vote(text)
+		return true
+	})
+
+	if readings == 0 {
+		if failure == nil {
+			failure = ctx.Err()
+		}
+		return 0, false, fmt.Errorf("pentacam cell %s: no OCR reading: %w", spec.Key, failure)
 	}
 
 	bestKey := ""
@@ -160,26 +175,22 @@ func pentacamReadNumericCell(
 		}
 	}
 
-	// Um único palpite normalmente não basta. However, these three cells are
-	// isolated, field-specific crops; on different Leptonica versions the
-	// same printed value can survive only one threshold/PSM combination.
-	// Accept that unambiguous result for those crops instead of losing a
-	// clearly visible value solely because the OCR runtime changed.
-	allowSingleVote := len(values) == 1 && (spec.Key == "thinnest_um" ||
-		spec.Key == "iha" || spec.Key == "z40_6mm_um")
+	allowSingleVote := spec.SingleVote && len(values) == 1
 	if (bestVotes < 2 && !allowSingleVote) || tie {
-		return 0, false
+		return 0, false, nil
 	}
 
-	return values[bestKey], true
+	return values[bestKey], true, nil
 }
+
+const pentacamNumericWhitelist = "0123456789.,+-"
 
 func pentacamNumericOCR(
 	executionContext context.Context,
 	data []byte,
 	psm int,
 ) (string, error) {
-	text, recognizeError := ocr.Recognize(executionContext, data, psm, "0123456789.,+-", false)
+	text, recognizeError := ocr.Recognize(executionContext, data, psm, pentacamNumericWhitelist, false)
 	if recognizeError != nil {
 		return "", recognizeError
 	}
@@ -212,6 +223,21 @@ func pentacamParseCellNumber(
 	return value, true
 }
 
+// cellVariants reads a cell at each scale, grey (auto-contrast) and binarized
+// at 150, in every mode.
+func cellVariants(scales []int, modes []ocr.Variant) []ocr.Variant {
+	var variants []ocr.Variant
+	for _, scale := range scales {
+		for _, threshold := range []uint8{0, 150} {
+			for _, mode := range modes {
+				mode.Scale, mode.Threshold = scale, threshold
+				variants = append(variants, mode)
+			}
+		}
+	}
+	return variants
+}
+
 // pentacamBinaryUpscale upscales a cell and binarizes it. Grey is the darkest
 // colour channel, so red/blue (out-of-norm) text keeps its contrast, and a
 // cell whose background is darker than its text (white digits on a red box)
@@ -228,27 +254,7 @@ func pentacamBinaryUpscale(
 	}
 
 	gray := ocr.PrepareGray(src, src.Bounds(), scale, 0)
-
-	// Polarity: most pixels are background. A dark majority means light text
-	// on a dark fill.
-	var dark int
-	for _, v := range gray.Pix {
-		if v < 128 {
-			dark++
-		}
-	}
-	invert := dark*2 > len(gray.Pix)
-
-	for i, v := range gray.Pix {
-		if invert {
-			v = 255 - v
-		}
-		if v < threshold {
-			gray.Pix[i] = 0
-		} else {
-			gray.Pix[i] = 255
-		}
-	}
+	ocr.ThresholdDarkText(gray, threshold)
 
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, gray); err != nil {
@@ -258,7 +264,7 @@ func pentacamBinaryUpscale(
 	return buf.Bytes(), nil
 }
 
-// valueKeySpec maps the extractor's value keys to their _field_spec.json
+// valueKeySpec maps the extractor's value keys to their field_spec.json
 // field, so that every cell is normalised with its printed format.
 var valueKeySpec = map[string]string{
 	"k1_d": "k1_d", "k2_d": "k2_d", "km_d": "km_d", "astigmatism_d": "astig_ant_d",
@@ -268,8 +274,8 @@ var valueKeySpec = map[string]string{
 	"bad_d": "bad_d",
 }
 
-func pentacamNormalizeCell(text string, spec pentacamCellSpec) (float64, bool) {
-	rule, ok := extractionfields.RuleFor(examKey, valueKeySpec[spec.Key])
+func pentacamNormalizeCell(text, key string) (float64, bool) {
+	rule, ok := extractionfields.RuleFor(examKey, valueKeySpec[key])
 	if !ok {
 		return 0, false
 	}

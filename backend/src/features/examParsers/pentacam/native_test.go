@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"refratia/backend/src/shared/pdf"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // Invented 5x9 / 3x9 test shapes (not any real report's font). Every column
@@ -99,7 +101,7 @@ func TestNativeSegmentBorderAdjacentWithUnit(t *testing.T) {
 	if gs[2].W != 1 || gs[2].H != 9 || strings.Count(gs[2].key()[4:], "1") != 1 {
 		t.Errorf("decimal point not a single pixel: %q", gs[2].key())
 	}
-	if gs[0].key() != "5x9:"+strings.Join(testFont['4'], "")[:0]+bitsOf(testFont['4']) {
+	if gs[0].key() != "5x9:"+bitsOf(testFont['4']) {
 		t.Errorf("key of '4' = %q", gs[0].key())
 	}
 	if gs[0].Box.Min.X != box.Min.X+2 {
@@ -164,8 +166,6 @@ func TestNativePagesAndMapSynthetic(t *testing.T) {
 	im := image.NewRGBA(image.Rect(0, 0, 40, 30))
 	tFill(im, im.Bounds(), tWhite)
 	jpeg.Encode(&jp, im, nil)
-	content := "0.5 0 0 -0.5 10 100 cm 1 0 0 1 0 0 cm 40 0 0 -30 0 30 cm /Im Do"
-	_ = content
 	pdfBytes := append([]byte("%PDF obj stream\r\n"), jp.Bytes()...)
 	pdfBytes = append(pdfBytes, []byte("\r\nendstream stream\n")...)
 	pdfBytes = append(pdfBytes, jp.Bytes()...)
@@ -361,7 +361,7 @@ func TestNativeSegmentSecond(t *testing.T) {
 
 func segmentNumberKey(ch rune) string { return glyphOf(ch).key() }
 
-// ---- real documents (gitignored frontend/data; absent -> skip) ----
+// ---- real documents (testcorpus) ----
 
 type realCell struct {
 	folder, eye string
@@ -393,7 +393,7 @@ func realPDF(t *testing.T, folder, eye string) []byte {
 }
 
 func realPath(t *testing.T, folder, eye string) string {
-	files, _ := filepath.Glob("../../../../../frontend/data/" + folder + "/PENTACAM*.pdf")
+	files := testcorpus.Glob(t, folder+"/PENTACAM*.pdf")
 	tok := regexp.MustCompile("[^A-Z0-9]+")
 	for _, f := range files {
 		got := "OS"
@@ -406,7 +406,7 @@ func realPath(t *testing.T, folder, eye string) string {
 			return f
 		}
 	}
-	t.Skip("no real Pentacam documents available")
+	t.Fatalf("corpus has no %s Pentacam for %s", eye, folder)
 	return ""
 }
 
@@ -432,7 +432,7 @@ func TestNativeRealDocumentCells(t *testing.T) {
 		if d.render[c.page] == nil {
 			png, err := pdf.RenderPageAtDPI(context.Background(), d.data, c.page, 450)
 			if err != nil {
-				t.Skip("pdftoppm unavailable: ", err)
+				t.Fatal(err)
 			}
 			img, _, err := image.Decode(bytes.NewReader(png))
 			if err != nil {
@@ -451,10 +451,6 @@ func TestNativeRealDocumentCells(t *testing.T) {
 		if !ok {
 			t.Errorf("%s: registration MAD %.2f ok=%v", c.printed, mad, ok)
 			continue
-		}
-		// negative control: the same rect against another page must be rejected
-		if _, other, ok := d.m.register(render, d.native[c.page-1], c.rect); ok {
-			t.Logf("%s: control page matched anyway (MAD %.2f): flat area", c.printed, other)
 		}
 		gs := segmentNumber(nat, nr)
 		if len(gs) != len(c.printed) {
@@ -476,17 +472,6 @@ func TestNativeRealDocumentCells(t *testing.T) {
 			seen[ch] = gs[i].key()
 		}
 	}
-}
-
-// nestedFloat reads exam[path...] as a float64 (absent / nil -> ok=false).
-func nestedFloat(exam map[string]any, path ...string) (float64, bool) {
-	var cur any = exam
-	for _, p := range path {
-		m, _ := cur.(map[string]any)
-		cur = m[p]
-	}
-	v, ok := cur.(float64)
-	return v, ok
 }
 
 // The cells Tesseract alone could not read (lost glyph, colour fill, border
@@ -519,7 +504,7 @@ func TestNativeTargetRecoveries(t *testing.T) {
 		if exams[id] == nil {
 			exams[id] = cachedExtractPDF(t, realPath(t, c.folder, c.eye))
 		}
-		got, present := nestedFloat(exams[id], c.path...)
+		got, present := numberAtPath(exams[id], c.path)
 		switch {
 		case !present && c.optional:
 		case !present || got != c.value:

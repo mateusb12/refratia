@@ -1,178 +1,52 @@
 package exams
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 
-	"refratia/backend/src/features/persistence/cases"
+	patientfeature "refratia/backend/src/features/persistence/patient"
+	"refratia/backend/src/shared/caselayout"
 	"refratia/backend/src/shared/fileStorage"
 	"refratia/backend/src/shared/httpresponse"
+	"refratia/backend/src/shared/upload"
 )
 
-func readExamMetadata(
-	value map[string]any,
-	key string,
-) string {
-	raw, ok := value[key]
-	if !ok {
-		return ""
-	}
-
-	result, _ := raw.(string)
-	return result
-}
-
-func loadExamManifest(
-	requestContext context.Context,
-	client fileStorage.Repository,
-	bucket string,
-	caseID string,
-) (map[string]any, []byte, error) {
-	key := fmt.Sprintf(
-		fileStorage.CasesPrefix+"%s/paciente_compilado.json",
-		caseID,
-	)
-
-	manifestObject, getManifestObjectError := client.GetObject(
-		requestContext,
-		&s3.GetObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(key),
-		},
-	)
-
-	if getManifestObjectError != nil {
-		return nil, nil, getManifestObjectError
-	}
-
-	defer manifestObject.Body.Close()
-
-	manifestBytes, readManifestError := io.ReadAll(
-		io.LimitReader(
-			manifestObject.Body,
-			fileStorage.MaxAnalysisSize,
-		),
-	)
-
-	if readManifestError != nil {
-		return nil, nil, readManifestError
-	}
-
-	var analysis map[string]any
-
-	if manifestDecodeError := json.Unmarshal(manifestBytes, &analysis); manifestDecodeError != nil {
-		return nil, nil, manifestDecodeError
-	}
-
-	return analysis, manifestBytes, nil
-}
-
-func (handler Handler) ServeExams(responseWriter http.ResponseWriter, request *http.Request) {
-	switch request.Method {
-	case http.MethodGet:
-		listSavedExams(responseWriter, request)
-
-	case http.MethodDelete:
-		handler.removeSavedExam(responseWriter, request)
-
-	default:
-		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
-	}
-}
-
-func (handler Handler) ServeDownload(responseWriter http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodGet {
-		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
+// listExams lists the saved documents from the exams table, one entry per
+// document (the OD and OS rows of an AO document are one entry). Objects in a
+// case folder without a row (superseded or uncommitted copies) are garbage
+// that cmd/reconcile reports.
+func (handler Handler) listExams(responseWriter http.ResponseWriter, request *http.Request) {
+	var rows []Exam
+	if err := handler.Database.WithContext(request.Context()).Where("bucket = ?", handler.Storage.Bucket).Order("id").Find(&rows).Error; err != nil {
+		httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "não foi possível listar os exames")
 		return
 	}
-
-	caseID := request.URL.Query().Get("caseId")
-	path := request.URL.Query().Get("path")
-	casePrefix := fmt.Sprintf(fileStorage.CasesPrefix+"%s/", caseID)
-
-	if !cases.ValidID(caseID) ||
-		!strings.HasPrefix(path, casePrefix) ||
-		path == casePrefix+"paciente_compilado.json" {
-		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "arquivo inválido")
-		return
+	patientIDs := []uint{}
+	for _, row := range rows {
+		if row.PatientID != nil {
+			patientIDs = append(patientIDs, *row.PatientID)
+		}
 	}
-
-	client, storageClientError := fileStorage.New(request.Context())
-	if storageClientError != nil {
-		httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "storage indisponível")
-		return
+	names := map[uint]string{}
+	if len(patientIDs) > 0 {
+		var patients []patientfeature.Patient
+		if err := handler.Database.WithContext(request.Context()).Where("id IN ?", patientIDs).Find(&patients).Error; err != nil {
+			httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "não foi possível listar os exames")
+			return
+		}
+		for _, patient := range patients {
+			names[patient.ID] = patient.FullName
+		}
 	}
-
-	object, downloadError := client.GetObject(
-		request.Context(),
-		&s3.GetObjectInput{
-			Bucket: aws.String(os.Getenv("BUCKET_NAME")),
-			Key:    aws.String(path),
-		},
-	)
-	if downloadError != nil {
-		httpresponse.WriteError(responseWriter, http.StatusNotFound, "arquivo não encontrado")
-		return
-	}
-	defer object.Body.Close()
-
-	contentType := aws.ToString(object.ContentType)
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-
-	filename := strings.NewReplacer("\"", "", "\r", "", "\n", "").Replace(filepath.Base(path))
-	responseWriter.Header().Set("Content-Type", contentType)
-	responseWriter.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
-	if object.ContentLength != nil {
-		responseWriter.Header().Set("Content-Length", fmt.Sprintf("%d", *object.ContentLength))
-	}
-
-	if _, copyError := io.Copy(responseWriter, object.Body); copyError != nil {
-		return
-	}
-}
-
-func listSavedExams(
-	responseWriter http.ResponseWriter,
-	request *http.Request,
-) {
-	client, storageClientError := fileStorage.New(request.Context())
-
-	if storageClientError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusInternalServerError,
-			"storage indisponível",
-		)
-		return
-	}
-
-	presigner, storagePresignerError := fileStorage.NewPresigner(request.Context())
-
-	if storagePresignerError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusInternalServerError,
-			"storage indisponível",
-		)
-		return
-	}
-
-	bucket := os.Getenv("BUCKET_NAME")
 
 	type storedExam struct {
 		CaseID       string `json:"caseId"`
@@ -187,818 +61,215 @@ func listSavedExams(
 		LastModified string `json:"lastModified,omitempty"`
 		Referenced   bool   `json:"referenced"`
 	}
-
-	exams := make([]storedExam, 0)
-
-	var casesContinuation *string
-
-	for {
-		cases, caseListError := client.ListObjectsV2(
-			request.Context(),
-			&s3.ListObjectsV2Input{
-				Bucket:            aws.String(bucket),
-				Prefix:            aws.String(fileStorage.CasesPrefix),
-				Delimiter:         aws.String("/"),
-				ContinuationToken: casesContinuation,
-			},
-		)
-
-		if caseListError != nil {
-			httpresponse.WriteError(
-				responseWriter,
-				http.StatusBadGateway,
-				"não foi possível listar os casos no Tigris",
-			)
-			return
+	exams := make([]storedExam, 0, len(rows))
+	byObject := map[string]int{}
+	signFailed := 0
+	var signError error
+	for _, row := range rows {
+		if index, seen := byObject[row.ObjectKey]; seen {
+			// Only an AO document has more than one row (OD and OS).
+			exams[index].Eye = "AO"
+			continue
 		}
-
-		for _, prefix := range cases.CommonPrefixes {
-			casePrefix := aws.ToString(prefix.Prefix)
-
-			caseID := strings.TrimSuffix(
-				strings.TrimPrefix(
-					casePrefix,
-					fileStorage.CasesPrefix,
-				),
-				"/",
-			)
-
-			if caseID == "" {
-				continue
-			}
-
-			patientName := "Paciente não identificado"
-
-			sourceByPath := make(
-				map[string]map[string]any,
-			)
-
-			analysis, _, manifestReadError := loadExamManifest(
-				request.Context(),
-				client,
-				bucket,
-				caseID,
-			)
-
-			if manifestReadError == nil {
-				ClassifySourceFiles(
-					analysis,
-				)
-
-				if patient, ok := analysis["patient"].(map[string]any); ok {
-					if fullName, ok := patient["full_name"].(string); ok &&
-						strings.TrimSpace(fullName) != "" {
-						patientName = fullName
-					}
-				}
-
-				if sourceFiles, ok := analysis["source_files"].([]any); ok {
-					for _, raw := range sourceFiles {
-						file, ok := raw.(map[string]any)
-
-						if !ok {
-							continue
-						}
-
-						path := readExamMetadata(
-							file,
-							"path",
-						)
-
-						if path != "" {
-							sourceByPath[path] = file
-						}
-					}
-				}
-			}
-
-			var objectsContinuation *string
-
-			for {
-				objects, objectListError := client.ListObjectsV2(
-					request.Context(),
-					&s3.ListObjectsV2Input{
-						Bucket:            aws.String(bucket),
-						Prefix:            aws.String(casePrefix),
-						ContinuationToken: objectsContinuation,
-					},
-				)
-
-				if objectListError != nil {
-					httpresponse.WriteError(
-						responseWriter,
-						http.StatusBadGateway,
-						"não foi possível listar os arquivos do caso",
-					)
-					return
-				}
-
-				for _, object := range objects.Contents {
-					key := aws.ToString(object.Key)
-
-					if key == "" ||
-						key == casePrefix ||
-						key == casePrefix+"paciente_compilado.json" {
-						continue
-					}
-
-					meta, referenced := sourceByPath[key]
-
-					exam := ""
-					eye := ""
-					contentType := ""
-
-					if referenced {
-						exam = readExamMetadata(
-							meta,
-							"exam",
-						)
-
-						eye = readExamMetadata(
-							meta,
-							"eye",
-						)
-
-						contentType = readExamMetadata(
-							meta,
-							"type",
-						)
-					}
-
-					signedURL := ""
-
-					signed, presignDownloadError := presigner.PresignGetObject(
-						request.Context(),
-						&s3.GetObjectInput{
-							Bucket: aws.String(bucket),
-							Key:    aws.String(key),
-						},
-					)
-
-					if presignDownloadError == nil {
-						signedURL = signed.URL
-					}
-
-					size := int64(0)
-
-					if object.Size != nil {
-						size = *object.Size
-					}
-
-					lastModified := ""
-
-					if object.LastModified != nil {
-						lastModified = object.LastModified.
-							UTC().
-							Format(time.RFC3339)
-					}
-
-					exams = append(
-						exams,
-						storedExam{
-							CaseID:       caseID,
-							PatientName:  patientName,
-							Filename:     filepath.Base(key),
-							Exam:         exam,
-							Eye:          eye,
-							ContentType:  contentType,
-							Path:         key,
-							SignedURL:    signedURL,
-							Size:         size,
-							LastModified: lastModified,
-							Referenced:   referenced,
-						},
-					)
-				}
-
-				if !aws.ToBool(objects.IsTruncated) {
-					break
-				}
-
-				objectsContinuation =
-					objects.NextContinuationToken
-			}
+		byObject[row.ObjectKey] = len(exams)
+		examKey := row.ExamType
+		if examKey == Unclassified {
+			examKey = "" // hand-uploaded documents: the page shows "Não processado"
 		}
-
-		if !aws.ToBool(cases.IsTruncated) {
-			break
+		patientName := row.PatientName
+		if row.PatientID != nil && names[*row.PatientID] != "" {
+			patientName = names[*row.PatientID]
 		}
-
-		casesContinuation =
-			cases.NextContinuationToken
+		if strings.TrimSpace(patientName) == "" {
+			patientName = "Paciente não identificado"
+		}
+		signedURL, err := handler.Storage.PresignGet(request.Context(), row.ObjectKey)
+		if err != nil {
+			signFailed, signError = signFailed+1, err
+		}
+		exams = append(exams, storedExam{
+			CaseID:       row.CaseID,
+			PatientName:  patientName,
+			Filename:     filepath.Base(row.ObjectKey),
+			Exam:         examKey,
+			Eye:          row.Eye,
+			ContentType:  row.ContentType,
+			Path:         row.ObjectKey,
+			SignedURL:    signedURL,
+			Size:         row.Size,
+			LastModified: row.CreatedAt.UTC().Format(time.RFC3339), // first confirm = upload time
+			Referenced:   row.Referenced,
+		})
 	}
-
-	sort.Slice(
-		exams,
-		func(left, right int) bool {
-			if exams[left].LastModified != exams[right].LastModified {
-				return exams[left].LastModified >
-					exams[right].LastModified
-			}
-
-			return exams[left].Filename <
-				exams[right].Filename
-		},
-	)
-
-	responseWriter.Header().Set(
-		"Content-Type",
-		"application/json",
-	)
-
-	json.NewEncoder(responseWriter).Encode(
-		map[string]any{
-			"exams": exams,
-		},
-	)
+	if signFailed > 0 {
+		// Counts only: keys name patients.
+		log.Printf("exams: %d of %d signed URLs failed (last error type %T)", signFailed, len(exams), signError)
+	}
+	sort.SliceStable(exams, func(left, right int) bool {
+		if exams[left].LastModified != exams[right].LastModified {
+			return exams[left].LastModified > exams[right].LastModified
+		}
+		return exams[left].Filename < exams[right].Filename
+	})
+	httpresponse.WriteJSON(responseWriter, http.StatusOK, map[string]any{"exams": exams})
 }
 
-func authorizeExamMutation(
-	responseWriter http.ResponseWriter,
-	request *http.Request,
-) bool {
-	token := os.Getenv("CASE_DELETE_TOKEN")
-
-	if token == "" {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusNotFound,
-			"operações de escrita no storage desabilitadas",
-		)
-		return false
+func (handler Handler) ServeDownload(responseWriter http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
+		return
 	}
-
-	if request.Header.Get("Authorization") != "Bearer "+token {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusUnauthorized,
-			"não autorizado",
-		)
-		return false
+	caseID := request.URL.Query().Get("caseId")
+	path := request.URL.Query().Get("path")
+	if !caselayout.ValidCaseID(caseID) || !caselayout.IsCaseObject(caseID, path) {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "arquivo inválido")
+		return
 	}
+	object, downloadError := handler.Storage.Get(request.Context(), path)
+	if downloadError != nil {
+		httpresponse.WriteError(responseWriter, http.StatusNotFound, "arquivo não encontrado")
+		return
+	}
+	defer object.Body.Close()
 
-	return true
+	contentType := aws.ToString(object.ContentType)
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	filename := strings.NewReplacer("\"", "", "\r", "", "\n", "").Replace(filepath.Base(path))
+	responseWriter.Header().Set("Content-Type", contentType)
+	responseWriter.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
+	if object.ContentLength != nil {
+		responseWriter.Header().Set("Content-Length", fmt.Sprintf("%d", *object.ContentLength))
+	}
+	_, _ = io.Copy(responseWriter, object.Body)
 }
 
-func (handler Handler) ServeUploadURL(
-	responseWriter http.ResponseWriter,
-	request *http.Request,
-) {
+func (handler Handler) ServeUploadURL(responseWriter http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
 		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-
-	if !authorizeExamMutation(responseWriter, request) {
+	if !httpresponse.RequireWriteToken(responseWriter, request, handler.WriteToken) {
 		return
 	}
-
 	var payload struct {
 		CaseID      string `json:"caseId"`
 		Filename    string `json:"filename"`
 		ContentType string `json:"contentType"`
 		Size        int64  `json:"size"`
 	}
-
-	if uploadRequestDecodeError := json.NewDecoder(
-		io.LimitReader(
-			request.Body,
-			64<<10,
-		),
-	).Decode(&payload); uploadRequestDecodeError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"payload inválido",
-		)
+	if decodeError := json.NewDecoder(io.LimitReader(request.Body, httpresponse.MaxRequestBody)).Decode(&payload); decodeError != nil {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "payload inválido")
 		return
 	}
-
-	if !cases.ValidID(payload.CaseID) {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"caso inválido",
-		)
+	if !caselayout.ValidCaseID(payload.CaseID) {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "caso inválido")
 		return
 	}
-
-	payload.Filename = filepath.Base(
-		strings.TrimSpace(
-			payload.Filename,
-		),
-	)
-
-	if payload.Filename == "" ||
-		payload.Filename == "." {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"nome de arquivo inválido",
-		)
+	payload.Filename = filepath.Base(strings.TrimSpace(payload.Filename))
+	if payload.Filename == "" || payload.Filename == "." {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "nome de arquivo inválido")
 		return
 	}
-
-	const maxDirectUploadSize = int64(20 << 20)
-
-	if payload.Size <= 0 ||
-		payload.Size > maxDirectUploadSize {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusRequestEntityTooLarge,
-			"arquivo deve ter no máximo 20 MB",
-		)
+	if payload.Size <= 0 || payload.Size > upload.MaxFileSize {
+		httpresponse.WriteError(responseWriter, http.StatusRequestEntityTooLarge, fmt.Sprintf("arquivo deve ter no máximo %d MB", upload.MaxFileSize>>20))
 		return
 	}
-
-	if !AllowedUploadTypes[payload.ContentType] {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusUnsupportedMediaType,
-			"tipo de arquivo não suportado",
-		)
+	if !upload.AllowedTypes[payload.ContentType] {
+		httpresponse.WriteError(responseWriter, http.StatusUnsupportedMediaType, "tipo de arquivo não suportado")
 		return
 	}
-
-	client, storageClientError := fileStorage.New(request.Context())
-
-	if storageClientError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusInternalServerError,
-			"storage indisponível",
-		)
+	if _, markerError := handler.Storage.Head(request.Context(), caselayout.MarkerKey(payload.CaseID)); markerError != nil {
+		httpresponse.WriteError(responseWriter, http.StatusNotFound, "caso não encontrado")
 		return
 	}
-
-	bucket := os.Getenv("BUCKET_NAME")
-
-	analysisKey := fmt.Sprintf(
-		fileStorage.CasesPrefix+"%s/paciente_compilado.json",
-		payload.CaseID,
-	)
-
-	if _, caseManifestLookupError := client.HeadObject(
-		request.Context(),
-		&s3.HeadObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(analysisKey),
-		},
-	); caseManifestLookupError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusNotFound,
-			"caso não encontrado",
-		)
+	key := caselayout.CaseObjectKey(payload.CaseID, fmt.Sprintf("%d-%s", time.Now().UTC().UnixNano(), safeName(payload.Filename)))
+	uploadURL, presignError := handler.Storage.PresignPut(request.Context(), key, payload.ContentType)
+	if presignError != nil {
+		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível gerar a URL de upload")
 		return
 	}
-
-	safeFilename := safeName(
-		payload.Filename,
-	)
-
-	if safeFilename == "" {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"nome de arquivo inválido",
-		)
-		return
-	}
-
-	key := fmt.Sprintf(
-		fileStorage.CasesPrefix+"%s/%d-%s",
-		payload.CaseID,
-		time.Now().UTC().UnixNano(),
-		safeFilename,
-	)
-
-	presigner, storagePresignerError := fileStorage.NewPresigner(
-		request.Context(),
-	)
-
-	if storagePresignerError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusInternalServerError,
-			"storage indisponível",
-		)
-		return
-	}
-
-	signed, presignUploadError := presigner.PresignPutObject(
-		request.Context(),
-		&s3.PutObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(key),
-			ContentType: aws.String(
-				payload.ContentType,
-			),
-		},
-	)
-
-	if presignUploadError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadGateway,
-			"não foi possível gerar a URL de upload",
-		)
-		return
-	}
-
-	responseWriter.Header().Set(
-		"Content-Type",
-		"application/json",
-	)
-
-	json.NewEncoder(responseWriter).Encode(
-		map[string]any{
-			"uploadUrl": signed.URL,
-			"path":      key,
-			"headers": map[string]string{
-				"Content-Type": payload.ContentType,
-			},
-		},
-	)
+	httpresponse.WriteJSON(responseWriter, http.StatusOK, map[string]any{
+		"uploadUrl": uploadURL,
+		"path":      key,
+		"headers":   map[string]string{"Content-Type": payload.ContentType},
+	})
 }
 
-func (handler Handler) removeSavedExam(
-	responseWriter http.ResponseWriter,
-	request *http.Request,
-) {
-	if !authorizeExamMutation(responseWriter, request) {
+// removeExam deletes a saved document: first from the case manifest, then the
+// object (restoring the manifest if that fails), then its rows. An object
+// already gone from storage still has its manifest entry and rows removed.
+func (handler Handler) removeExam(responseWriter http.ResponseWriter, request *http.Request) {
+	if !httpresponse.RequireWriteToken(responseWriter, request, handler.WriteToken) {
 		return
 	}
-
 	var payload struct {
 		CaseID string `json:"caseId"`
 		Path   string `json:"path"`
 	}
-
-	if deleteRequestDecodeError := json.NewDecoder(
-		io.LimitReader(
-			request.Body,
-			64<<10,
-		),
-	).Decode(&payload); deleteRequestDecodeError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"payload inválido",
-		)
+	if decodeError := json.NewDecoder(io.LimitReader(request.Body, httpresponse.MaxRequestBody)).Decode(&payload); decodeError != nil {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "payload inválido")
+		return
+	}
+	if !caselayout.ValidCaseID(payload.CaseID) {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "caso inválido")
+		return
+	}
+	if !caselayout.IsCaseObject(payload.CaseID, payload.Path) {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "arquivo inválido")
+		return
+	}
+	ctx, store := request.Context(), handler.Storage
+	_, headError := store.Head(ctx, payload.Path)
+	objectGone := fileStorage.IsNotFound(headError)
+	if headError != nil && !objectGone {
+		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível consultar o arquivo")
 		return
 	}
 
-	if !cases.ValidID(payload.CaseID) {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"caso inválido",
-		)
-		return
-	}
-
-	casePrefix := fmt.Sprintf(
-		fileStorage.CasesPrefix+"%s/",
-		payload.CaseID,
-	)
-
-	if !strings.HasPrefix(
-		payload.Path,
-		casePrefix,
-	) ||
-		payload.Path ==
-			casePrefix+"paciente_compilado.json" {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"arquivo inválido",
-		)
-		return
-	}
-
-	client, storageClientError := fileStorage.New(request.Context())
-
-	if storageClientError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusInternalServerError,
-			"storage indisponível",
-		)
-		return
-	}
-
-	bucket := os.Getenv("BUCKET_NAME")
-
-	if _, examObjectLookupError := client.HeadObject(
-		request.Context(),
-		&s3.HeadObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(payload.Path),
-		},
-	); examObjectLookupError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusNotFound,
-			"arquivo não encontrado",
-		)
-		return
-	}
-
-	analysis, originalManifest, manifestReadError :=
-		loadExamManifest(
-			request.Context(),
-			client,
-			bucket,
-			payload.CaseID,
-		)
-
-	analysisKey :=
-		casePrefix + "paciente_compilado.json"
-
+	analysis, original, manifestReadError := caselayout.LoadMarkerBytes(ctx, store, payload.CaseID)
 	// A manifest that exists but cannot be read would be left pointing at the
 	// deleted object: fail before touching anything.
 	if manifestReadError != nil && !fileStorage.IsNotFound(manifestReadError) {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadGateway,
-			"não foi possível ler o manifesto do caso",
-		)
+		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível ler o manifesto do caso")
 		return
 	}
-
-	manifestChanged := false
-	deletedExam := ""
-	deletedEye := ""
-
-	if manifestReadError == nil {
-		if sourceFiles, ok := analysis["source_files"].([]any); ok {
-			filtered := make(
-				[]any,
-				0,
-				len(sourceFiles),
-			)
-
-			for _, raw := range sourceFiles {
-				file, ok := raw.(map[string]any)
-
-				if !ok {
-					filtered = append(
-						filtered,
-						raw,
-					)
-					continue
-				}
-
-				if readExamMetadata(
-					file,
-					"path",
-				) == payload.Path {
-					manifestChanged = true
-					deletedExam =
-						readExamMetadata(
-							file,
-							"exam",
-						)
-					deletedEye =
-						readExamMetadata(
-							file,
-							"eye",
-						)
-					continue
-				}
-
-				filtered = append(
-					filtered,
-					raw,
-				)
-			}
-
-			if manifestChanged {
-				analysis["source_files"] = filtered
-			}
-		}
-	}
-
-	if manifestChanged && deletedExam != "" {
-		if exams, ok := analysis["exams"].(map[string]any); ok {
-			if rawExam, exists := exams[deletedExam]; exists {
-				if exam, ok := rawExam.(map[string]any); ok {
-					if sources, ok := exam["source"].([]any); ok {
-						filteredSources := make(
-							[]any,
-							0,
-							len(sources),
-						)
-
-						for _, raw := range sources {
-							source, _ :=
-								raw.(string)
-
-							if source != payload.Path {
-								filteredSources =
-									append(
-										filteredSources,
-										raw,
-									)
-							}
-						}
-
-						exam["source"] =
-							filteredSources
-					}
-
-					if deletedEye != "" {
-						stillHasEyeSource := false
-
-						if sourceFiles, ok :=
-							analysis["source_files"].([]any); ok {
-							for _, raw := range sourceFiles {
-								file, ok :=
-									raw.(map[string]any)
-
-								if !ok {
-									continue
-								}
-
-								if readExamMetadata(
-									file,
-									"exam",
-								) != deletedExam {
-									continue
-								}
-
-								remainingEye :=
-									readExamMetadata(
-										file,
-										"eye",
-									)
-
-								if remainingEye ==
-									deletedEye ||
-									remainingEye == "AO" {
-									stillHasEyeSource = true
-									break
-								}
-							}
-						}
-
-						if !stillHasEyeSource {
-							if eyes, ok :=
-								exam["eyes"].(map[string]any); ok {
-								if deletedEye == "AO" {
-									for eye := range eyes {
-										delete(
-											eyes,
-											eye,
-										)
-									}
-								} else {
-									delete(
-										eyes,
-										deletedEye,
-									)
-								}
-
-								exam["eyes"] = eyes
-							}
-						}
-					}
-
-					sourceCount := 0
-
-					if sources, ok :=
-						exam["source"].([]any); ok {
-						sourceCount = len(sources)
-					}
-
-					eyeCount := 0
-
-					if eyes, ok :=
-						exam["eyes"].(map[string]any); ok {
-						eyeCount = len(eyes)
-					}
-
-					if sourceCount == 0 &&
-						eyeCount == 0 {
-						delete(
-							exams,
-							deletedExam,
-						)
-					} else {
-						exams[deletedExam] = exam
-					}
-				}
-			}
-
-			analysis["exams"] = exams
-		}
-	}
-
+	markerKey := caselayout.MarkerKey(payload.CaseID)
+	manifestChanged := manifestReadError == nil && patientfeature.RemoveSource(analysis, payload.Path)
 	if manifestChanged {
-		updatedManifest, manifestEncodeError :=
-			json.MarshalIndent(
-				analysis,
-				"",
-				"  ",
-			)
-
-		if manifestEncodeError != nil {
-			httpresponse.WriteError(
-				responseWriter,
-				http.StatusInternalServerError,
-				"não foi possível atualizar o manifesto",
-			)
+		updated, encodeError := json.MarshalIndent(analysis, "", "  ")
+		if encodeError != nil {
+			httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "não foi possível atualizar o manifesto")
 			return
 		}
-
-		if _, manifestWriteError := client.PutObject(
-			request.Context(),
-			&s3.PutObjectInput{
-				Bucket: aws.String(bucket),
-				Key: aws.String(
-					analysisKey,
-				),
-				Body: bytes.NewReader(
-					updatedManifest,
-				),
-				ContentType: aws.String(
-					"application/json",
-				),
-			},
-		); manifestWriteError != nil {
-			httpresponse.WriteError(
-				responseWriter,
-				http.StatusBadGateway,
-				"não foi possível atualizar o manifesto",
-			)
+		if writeError := store.Put(ctx, markerKey, updated, "application/json"); writeError != nil {
+			httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível atualizar o manifesto")
 			return
 		}
 	}
 
-	_, deleteObjectError := client.DeleteObject(
-		request.Context(),
-		&s3.DeleteObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(payload.Path),
-		},
-	)
-
-	if deleteObjectError != nil {
-		if manifestChanged &&
-			len(originalManifest) > 0 {
-			if _, restoreError := client.PutObject(
-				request.Context(),
-				&s3.PutObjectInput{
-					Bucket: aws.String(bucket),
-					Key: aws.String(
-						analysisKey,
-					),
-					Body: bytes.NewReader(
-						originalManifest,
-					),
-					ContentType: aws.String(
-						"application/json",
-					),
-				},
-			); restoreError != nil {
-				log.Printf("exam delete: manifest rollback failed for %s: %v", payload.CaseID, restoreError)
-				httpresponse.WriteError(
-					responseWriter,
-					http.StatusInternalServerError,
-					"não foi possível excluir o arquivo e restaurar o manifesto",
-				)
-				return
+	if !objectGone {
+		if deleteError := store.Delete(ctx, payload.Path); deleteError != nil {
+			if manifestChanged {
+				if restoreError := store.Put(ctx, markerKey, original, "application/json"); restoreError != nil {
+					log.Printf("exam delete: manifest rollback failed for %s: %v", payload.CaseID, restoreError)
+					httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "não foi possível excluir o arquivo e restaurar o manifesto")
+					return
+				}
 			}
+			httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível excluir o arquivo")
+			return
 		}
-
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadGateway,
-			"não foi possível excluir o arquivo",
-		)
-		return
 	}
 
-	if deleteMetadataError := handler.deleteExamRecord(payload.Path, bucket); deleteMetadataError != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusInternalServerError,
-			"arquivo excluído, mas não foi possível excluir seus metadados",
-		)
+	if deleteError := handler.Database.Where("object_key = ? AND bucket = ?", payload.Path, store.Bucket).Delete(&Exam{}).Error; deleteError != nil {
+		httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "arquivo excluído, mas não foi possível excluir seus metadados")
 		return
 	}
-
-	responseWriter.Header().Set(
-		"Content-Type",
-		"application/json",
-	)
-
-	json.NewEncoder(responseWriter).Encode(
-		map[string]any{
-			"deleted":         true,
-			"path":            payload.Path,
-			"manifestUpdated": manifestChanged,
-		},
-	)
+	httpresponse.WriteJSON(responseWriter, http.StatusOK, map[string]any{
+		"deleted":         true,
+		"path":            payload.Path,
+		"manifestUpdated": manifestChanged,
+	})
 }

@@ -21,13 +21,17 @@ func ExtractPDF(executionContext context.Context, data []byte) (Result, error) {
 	if _, _, errorValue := pdfutil.Inspect(executionContext, data); errorValue != nil {
 		return Result{}, errorValue
 	}
-	return extractPDF(executionContext, data, true)
+	return extractPDF(executionContext, data)
 }
 
 // identityBandFraction: the identity header (name, birth date, Calculation ID)
 // sits at ~13% of the page height and the exam timestamp at ~25% on the sample
 // EyeSuite reports. ponytail: fixed band; widen it if a layout prints lower.
 const identityBandFraction = 0.30
+
+// psmAutoLayout is tesseract's PSM 3 (fully automatic page segmentation),
+// what the CLI uses without --psm; the EyeSuite panels are multi-column.
+const psmAutoLayout = 3
 
 // ExtractIdentity is the fast path for the identity pre-fill: OCR of the
 // header band only, 300 DPI first and 450 only when the panel was not read.
@@ -67,7 +71,7 @@ func extractIdentityBand(executionContext context.Context, data []byte, dpi int)
 	if errorValue != nil {
 		return Identity{}, errorValue
 	}
-	tsv, errorValue := ocr.RunTesseractTSV(executionContext, bandPNG)
+	tsv, errorValue := ocr.Recognize(executionContext, bandPNG, psmAutoLayout, "", true)
 	if errorValue != nil {
 		return Identity{}, errorValue
 	}
@@ -80,7 +84,7 @@ type dpiAttempt struct {
 	errorValue error
 }
 
-func extractPDF(executionContext context.Context, data []byte, parallelDPI bool) (Result, error) {
+func extractPDF(executionContext context.Context, data []byte) (Result, error) {
 	dpis := []int{300, 450}
 	attempt := func(executionContext context.Context, dpi int) (dpiAttempt, error) {
 		taskIdentifier := fmt.Sprintf("eyesuite-dpi-%d", dpi)
@@ -93,7 +97,7 @@ func extractPDF(executionContext context.Context, data []byte, parallelDPI bool)
 			return dpiAttempt{errorValue: errorValue}, nil
 		}
 
-		tsv, errorValue := ocr.RunTesseractTSV(executionContext, image)
+		tsv, errorValue := ocr.Recognize(executionContext, image, psmAutoLayout, "", true)
 		if errorValue != nil {
 			progress.ReportTask(executionContext, taskIdentifier, taskLabel, progress.TaskStatusFailed, 100)
 			return dpiAttempt{errorValue: errorValue}, nil
@@ -118,21 +122,9 @@ func extractPDF(executionContext context.Context, data []byte, parallelDPI bool)
 		return dpiAttempt{exam: exam, identity: &identity}, nil
 	}
 
-	attempts := make([]dpiAttempt, len(dpis))
-	if parallelDPI {
-		results, errorValue := parallelwork.Map(executionContext, dpis, 2, attempt)
-		if errorValue != nil {
-			return Result{}, errorValue
-		}
-		attempts = results
-	} else {
-		for index, dpi := range dpis {
-			result, _ := attempt(executionContext, dpi)
-			attempts[index] = result
-			if result.identity != nil {
-				break
-			}
-		}
+	attempts, errorValue := parallelwork.Map(executionContext, dpis, 2, attempt)
+	if errorValue != nil {
+		return Result{}, errorValue
 	}
 
 	var bestExam map[string]any

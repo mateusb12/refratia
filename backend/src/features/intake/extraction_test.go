@@ -2,19 +2,13 @@ package intake
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
-	"refratia/backend/src/features/persistence/cases"
-	"refratia/backend/src/shared/fileStorage"
+	"errors"
+	"strings"
 	"testing"
-)
 
-func TestPreparedPromptLabelIncludesPDFPage(t *testing.T) {
-	label := preparedPromptLabel(preparedFile{File: UploadedFile{Metadata: FileMetadata{Filename: "exame.pdf"}}, Page: 8})
-	if label != "Arquivo: exame.pdf — página 8" {
-		t.Fatalf("unexpected page label: %q", label)
-	}
-}
+	"refratia/backend/src/shared/caselayout"
+	"refratia/backend/src/shared/config"
+)
 
 func TestPrepareExtractionFilesRejectsInvalidPDF(t *testing.T) {
 	_, errorValue := prepareExtractionFiles(context.Background(), []UploadedFile{{Metadata: FileMetadata{Filename: "exame.pdf", ContentType: "application/pdf"}, Data: []byte("not a pdf")}})
@@ -24,7 +18,7 @@ func TestPrepareExtractionFilesRejectsInvalidPDF(t *testing.T) {
 }
 
 func TestStoredAnalysisRejectsDifferentFile(t *testing.T) {
-	files := []FileMetadata{{Filename: "exame.pdf", SHA256: "hash-correto", Key: fileStorage.DraftsPrefix + "intake/exame.pdf"}}
+	files := []FileMetadata{{Filename: "exame.pdf", SHA256: "hash-correto", Key: caselayout.DraftsPrefix + "intake/exame.pdf"}}
 	valid := map[string]any{"source_files": []any{map[string]any{"path": "exame.pdf", "sha256": "hash-correto"}}}
 	if errorValue := validateStoredAnalysis(valid, files); errorValue != nil {
 		t.Fatalf("expected matching analysis: %v", errorValue)
@@ -33,87 +27,6 @@ func TestStoredAnalysisRejectsDifferentFile(t *testing.T) {
 	tampered := map[string]any{"source_files": []any{map[string]any{"path": "exame.pdf", "sha256": "outro-hash"}}}
 	if errorValue := validateStoredAnalysis(tampered, files); errorValue == nil {
 		t.Fatal("expected mismatched file to be rejected")
-	}
-}
-
-func TestDeleteCaseRequiresToken(t *testing.T) {
-	t.Setenv("CASE_DELETE_TOKEN", "secret")
-	request := httptest.NewRequest(http.MethodDelete, "/api/cases/case-20260815T155045Z-da4bf173", nil)
-	response := httptest.NewRecorder()
-	cases.Handler{}.ServeCase(response, request)
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("expected unauthorized deletion, got %d", response.Code)
-	}
-}
-
-func TestDecodeAnalysisAllowsSingleExamWithMalformedAbsentExam(t *testing.T) {
-	analysis, errorValue := decodeAnalysis(`{"patient":{"full_name":"Paciente"},"exams":{"fundus_retinography":{"source":["olho.jpeg"]},"iol_calculation":null}}`)
-	if errorValue != nil {
-		t.Fatalf("expected isolated exam to be accepted: %v", errorValue)
-	}
-	exams := analysis["exams"].(map[string]any)
-	if _, exists := exams["iol_calculation"]; exists {
-		t.Fatal("expected malformed absent exam to be removed")
-	}
-}
-
-func TestDecodeAnalysisMovesExtractionNotesOutOfExams(t *testing.T) {
-	analysis, errorValue := decodeAnalysis(`{"patient":{"full_name":"Paciente"},"exams":{"pentacam_corneal_tomography":{"source":[]},"extraction_notes":{"method":"vision"}}}`)
-	if errorValue != nil {
-		t.Fatalf("expected misplaced metadata to be normalized: %v", errorValue)
-	}
-	if _, ok := analysis["extraction_notes"]; !ok {
-		t.Fatal("expected extraction_notes at the root")
-	}
-	if _, ok := analysis["exams"].(map[string]any)["extraction_notes"]; ok {
-		t.Fatal("expected extraction_notes to be removed from exams")
-	}
-}
-
-func TestPentacamRepairFillsOnlyMissingMetrics(t *testing.T) {
-	analysis := map[string]any{"exams": map[string]any{
-		"pentacam_corneal_tomography": map[string]any{
-			"source": []any{"od.pdf", "os.pdf"},
-			"eyes": map[string]any{
-				"OD": map[string]any{"general": map[string]any{"pachymetry_thinnest_um": 529.0, "k_max_anterior_diopters": 44.2}},
-				"OS": map[string]any{"general": map[string]any{"pachymetry_thinnest_um": 526.0, "k_max_anterior_diopters": 45.5}},
-			},
-		},
-	}}
-	files := []UploadedFile{
-		{Metadata: FileMetadata{Filename: "od.pdf"}},
-		{Metadata: FileMetadata{Filename: "os.pdf"}},
-		{Metadata: FileMetadata{Filename: "biometria.pdf"}},
-	}
-
-	selected := pentacamFilesNeedingRepair(analysis, files)
-	if len(selected) != 2 || selected[0].Metadata.Filename != "od.pdf" || selected[1].Metadata.Filename != "os.pdf" {
-		t.Fatalf("expected only Pentacam sources, got %#v", selected)
-	}
-
-	mergePentacamRepair(analysis, map[string]any{"eyes": map[string]any{
-		"OD": map[string]any{
-			"general":                map[string]any{"k_max_anterior_diopters": 99.0},
-			"belin_ambrosio":         map[string]any{"d": 0.65, "art_max": 416.0},
-			"topometric_indices_8mm": map[string]any{"isv": 10.0, "iva": 0.09, "iha": 4.2, "ihd": 0.018, "ki": 1.01, "cki": 1.0},
-			"corneal_rings":          map[string]any{"zernike": map[string]any{"5mm": map[string]any{"z31_coma": 0.097}}},
-			"cataract_preop":         map[string]any{"total_corneal_z40_6mm_um": 0.287},
-		},
-		"OS": map[string]any{
-			"belin_ambrosio":         map[string]any{"d": 2.27, "art_max": 366.0},
-			"topometric_indices_8mm": map[string]any{"isv": 20.0, "iva": 0.18, "iha": 12.8, "ihd": 0.025, "ki": 1.01, "cki": 0.98},
-			"corneal_rings":          map[string]any{"zernike": map[string]any{"5mm": map[string]any{"z31_coma": 0.299}}},
-			"cataract_preop":         map[string]any{"total_corneal_z40_6mm_um": 0.602},
-		},
-	}})
-
-	exam := pentacamExam(analysis)
-	if pentacamNeedsRepair(exam) {
-		t.Fatal("expected targeted repair to complete Pentacam metrics")
-	}
-	od := exam["eyes"].(map[string]any)["OD"].(map[string]any)
-	if od["general"].(map[string]any)["k_max_anterior_diopters"] != 44.2 {
-		t.Fatal("repair must not overwrite an existing extracted value")
 	}
 }
 
@@ -175,39 +88,6 @@ func TestNormalizeExtractionMetadataMovesIdentityVerification(t *testing.T) {
 	}
 }
 
-func TestDropMalformedOptionalExamsTreatsNullAsAbsent(t *testing.T) {
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"iol_calculation": nil,
-			"oct_retina":      nil,
-		},
-	}
-
-	dropMalformedOptionalExams(analysis)
-
-	exams := analysis["exams"].(map[string]any)
-
-	if _, exists := exams["iol_calculation"]; exists {
-		t.Fatal("null IOL must be treated as absent")
-	}
-
-	if _, exists := exams["oct_retina"]; exists {
-		t.Fatal("null OCT must be treated as absent")
-	}
-
-	notes, _ := analysis["extraction_notes"].(map[string]any)
-	if notes == nil {
-		return
-	}
-
-	if invalid, _ := notes["invalid_exams"].([]any); len(invalid) != 0 {
-		t.Fatalf(
-			"null optional exams must not generate invalid_exams: %#v",
-			invalid,
-		)
-	}
-}
-
 func TestDecodeFallbackAnalysisAllowsIdentityOnly(
 	t *testing.T,
 ) {
@@ -223,26 +103,18 @@ func TestDecodeFallbackAnalysisAllowsIdentityOnly(
 	)
 
 	if errorValue != nil {
-		t.Fatalf(
-			"fallback apenas de identidade deveria ser válido: %v",
-			errorValue,
-		)
+		t.Fatalf("fallback apenas de identidade deveria ser válido: %v", errorValue)
 	}
 
 	if _, exists := fallback["exams"]; exists {
-		t.Fatal(
-			"fallback de identidade não deveria inventar exams",
-		)
+		t.Fatal("fallback de identidade não deveria inventar exams")
 	}
 
 	entries, ok :=
 		fallback["verificacao_identidade"].([]any)
 
 	if !ok || len(entries) != 1 {
-		t.Fatalf(
-			"verificacao_identidade inesperada: %#v",
-			fallback["verificacao_identidade"],
-		)
+		t.Fatalf("verificacao_identidade inesperada: %#v", fallback["verificacao_identidade"])
 	}
 }
 
@@ -266,28 +138,20 @@ func TestDecodeFallbackAnalysisAllowsPartialExamWithoutSource(
 	)
 
 	if errorValue != nil {
-		t.Fatalf(
-			"exame parcial sem source deveria ser válido no fallback: %v",
-			errorValue,
-		)
+		t.Fatalf("exame parcial sem source deveria ser válido no fallback: %v", errorValue)
 	}
 
 	exams, ok :=
 		fallback["exams"].(map[string]any)
 
 	if !ok {
-		t.Fatalf(
-			"exams ausente: %#v",
-			fallback,
-		)
+		t.Fatalf("exams ausente: %#v", fallback)
 	}
 
 	if _, exists :=
 		exams["pentacam_corneal_tomography"]; !exists {
 
-		t.Fatal(
-			"exame parcial foi removido indevidamente",
-		)
+		t.Fatal("exame parcial foi removido indevidamente")
 	}
 }
 
@@ -305,29 +169,7 @@ func TestDecodeFallbackAnalysisRejectsUnknownExam(
 	)
 
 	if errorValue == nil {
-		t.Fatal(
-			"fallback não pode aceitar tipo de exame desconhecido",
-		)
-	}
-}
-
-func TestDecodeAnalysisRemainsStrictForFinalPayload(
-	t *testing.T,
-) {
-	_, errorValue := decodeAnalysis(
-		`{
-			"verificacao_identidade": [
-				{
-					"source": "arquivo.jpeg"
-				}
-			]
-		}`,
-	)
-
-	if errorValue == nil {
-		t.Fatal(
-			"decoder final deve continuar exigindo contrato completo",
-		)
+		t.Fatal("fallback não pode aceitar tipo de exame desconhecido")
 	}
 }
 
@@ -364,272 +206,58 @@ func TestIdentityOnlyFallbackDoesNotRemoveLocalExams(
 		t.Fatal(errorValue)
 	}
 
-	mergeFallbackAnalysis(
-		local,
-		fallback,
-	)
+	mergeFallbackAnalysis(local, fallback)
 
 	exams, ok := local["exams"].(map[string]any)
 
 	if !ok {
-		t.Fatalf(
-			"exams local desapareceu: %#v",
-			local,
-		)
+		t.Fatalf("exams local desapareceu: %#v", local)
 	}
 
 	if _, exists :=
 		exams["fundus_retinography"]; !exists {
 
-		t.Fatal(
-			"fallback parcial removeu exame local",
-		)
+		t.Fatal("fallback parcial removeu exame local")
 	}
 }
 
-func TestNormalizeRetinographyCanonicalAliases(
-	t *testing.T,
-) {
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"fundus_retinography": map[string]any{
-				"eyes": map[string]any{
-					"OD": map[string]any{
-						"patient_id":           "PACIENTE TESTE",
-						"mode":                 "Retina",
-						"acquisition_datetime": "2026-07-30 12:08:22",
-					},
-					"OS": map[string]any{
-						"patient_id":           "PACIENTE TESTE",
-						"mode":                 "Retina",
-						"acquisition_datetime": "2026-07-30 12:10:09",
-					},
-				},
-			},
-		},
-	}
-
-	normalizeRetinographyCanonical(analysis)
-
-	exams := analysis["exams"].(map[string]any)
-	exam := exams["fundus_retinography"].(map[string]any)
-	eyes := exam["eyes"].(map[string]any)
-
-	od := eyes["OD"].(map[string]any)
-	os := eyes["OS"].(map[string]any)
-
-	if od["eye"] != "OD" {
-		t.Fatalf(
-			"OD eye não canonizado: %#v",
-			od,
-		)
-	}
-
-	if os["eye"] != "OS" {
-		t.Fatalf(
-			"OS eye não canonizado: %#v",
-			os,
-		)
-	}
-
-	if od["exam_datetime"] !=
-		"2026-07-30 12:08:22" {
-
-		t.Fatalf(
-			"OD datetime não canonizado: %#v",
-			od,
-		)
-	}
-
-	if os["exam_datetime"] !=
-		"2026-07-30 12:10:09" {
-
-		t.Fatalf(
-			"OS datetime não canonizado: %#v",
-			os,
-		)
-	}
-
-	if exam["id"] != "PACIENTE TESTE" {
-		t.Fatalf(
-			"id não promovido: %#v",
-			exam,
-		)
-	}
-
-	if exam["device_or_mode"] != "Retina" {
-		t.Fatalf(
-			"device_or_mode não promovido: %#v",
-			exam,
-		)
-	}
-}
-
-func TestDecodeAnalysisCanonicalizesRetinography(
-	t *testing.T,
-) {
-	raw := `{
-		"patient": {
-			"full_name": "PACIENTE TESTE"
-		},
-		"exams": {
-			"fundus_retinography": {
-				"source": [
-					"od.jpeg",
-					"os.jpeg"
-				],
-				"eyes": {
-					"OD": {
-						"patient_id": "PACIENTE TESTE",
-						"mode": "Retina",
-						"acquisition_datetime": "2026-07-30 12:08:22"
-					},
-					"OS": {
-						"patient_id": "PACIENTE TESTE",
-						"mode": "Retina",
-						"acquisition_datetime": "2026-07-30 12:10:09"
-					}
-				}
-			}
+// Whatever datetime alias the model used becomes exam_datetime; eye, mode,
+// exam id and device default from the payload.
+func TestNormalizeRetinographyCanonical(t *testing.T) {
+	for _, alias := range []string{"acquisition_datetime", "date_time"} {
+		eyes := map[string]any{
+			"OD": map[string]any{"patient_id": "PACIENTE TESTE", alias: "2026-07-30 12:08:22"},
+			"OS": map[string]any{"patient_id": "PACIENTE TESTE", alias: "2026-07-30 12:10:09", "mode": "Retina"},
 		}
-	}`
+		exam := map[string]any{"eyes": eyes}
+		normalizeRetinographyCanonical(map[string]any{"exams": map[string]any{"fundus_retinography": exam}})
 
-	analysis, errorValue := decodeAnalysis(raw)
-
-	if errorValue != nil {
-		t.Fatal(errorValue)
-	}
-
-	exams := analysis["exams"].(map[string]any)
-	exam := exams["fundus_retinography"].(map[string]any)
-	eyes := exam["eyes"].(map[string]any)
-	od := eyes["OD"].(map[string]any)
-
-	if od["eye"] != "OD" {
-		t.Fatalf(
-			"decoder não canonizou eye: %#v",
-			od,
-		)
-	}
-
-	if od["exam_datetime"] !=
-		"2026-07-30 12:08:22" {
-
-		t.Fatalf(
-			"decoder não canonizou datetime: %#v",
-			od,
-		)
+		od, os := eyes["OD"].(map[string]any), eyes["OS"].(map[string]any)
+		if od["eye"] != "OD" || os["eye"] != "OS" || od["mode"] != "Retina" || os["mode"] != "Retina" {
+			t.Errorf("%s: eyes not canonical: %v %v", alias, od, os)
+		}
+		if od["exam_datetime"] != "2026-07-30 12:08:22" || os["exam_datetime"] != "2026-07-30 12:10:09" {
+			t.Errorf("%s: exam_datetime not canonical: %v %v", alias, od, os)
+		}
+		if exam["id"] != "PACIENTE TESTE" || exam["device_or_mode"] != "Retina" {
+			t.Errorf("%s: exam id/device not promoted: %v", alias, exam)
+		}
 	}
 }
 
-func TestNormalizeRetinographyCanonicalDateTimeShape(
-	t *testing.T,
-) {
-	// Reproduz exatamente o formato observado no JSON final real.
-	analysis := map[string]any{
-		"exams": map[string]any{
-			"fundus_retinography": map[string]any{
-				"eyes": map[string]any{
-					"OD": map[string]any{
-						"date_time":  "2026-07-30 12:08:22",
-						"patient_id": "PACIENTE TESTE",
-					},
-					"OS": map[string]any{
-						"date_time":  "2026-07-30 12:10:09",
-						"patient_id": "PACIENTE TESTE",
-					},
-				},
-				"source": []any{
-					"RETINA__OD__PACIENTE_TESTE__20260730_120822.jpeg",
-					"RETINA__OS__PACIENTE_TESTE__20260730_121009.jpeg",
-				},
-			},
-		},
+// Without an OpenAI key the fallback fails before any PDF is prepared: local
+// results are kept with the reason in fallback_warning; none is an error.
+func TestFallbackWithoutKey(t *testing.T) {
+	files := []UploadedFile{{Metadata: FileMetadata{Filename: "exame.pdf", ContentType: "application/pdf"}, Data: []byte("not a pdf")}}
+	if err := applyOpenAIFallback(context.Background(), config.OpenAI{}, map[string]any{"exams": map[string]any{}}, files); !errors.Is(err, errOpenAIKeyMissing) {
+		t.Fatalf("no local results: %v, want the missing key (a PDF was prepared?)", err)
 	}
-
-	normalizeRetinographyCanonical(analysis)
-
-	exams :=
-		analysis["exams"].(map[string]any)
-
-	exam :=
-		exams["fundus_retinography"].(map[string]any)
-
-	eyes :=
-		exam["eyes"].(map[string]any)
-
-	od :=
-		eyes["OD"].(map[string]any)
-
-	os :=
-		eyes["OS"].(map[string]any)
-
-	if od["patient_id"] != "PACIENTE TESTE" {
-		t.Fatalf(
-			"OD patient_id: %#v",
-			od,
-		)
+	analysis := completeRetinaAnalysis()
+	if err := applyOpenAIFallback(context.Background(), config.OpenAI{}, analysis, files); err != nil {
+		t.Fatal(err)
 	}
-
-	if od["eye"] != "OD" {
-		t.Fatalf(
-			"OD eye não canonizado: %#v",
-			od,
-		)
-	}
-
-	if os["eye"] != "OS" {
-		t.Fatalf(
-			"OS eye não canonizado: %#v",
-			os,
-		)
-	}
-
-	if od["mode"] != "Retina" {
-		t.Fatalf(
-			"OD mode não canonizado: %#v",
-			od,
-		)
-	}
-
-	if os["mode"] != "Retina" {
-		t.Fatalf(
-			"OS mode não canonizado: %#v",
-			os,
-		)
-	}
-
-	if od["exam_datetime"] !=
-		"2026-07-30 12:08:22" {
-
-		t.Fatalf(
-			"OD exam_datetime: %#v",
-			od,
-		)
-	}
-
-	if os["exam_datetime"] !=
-		"2026-07-30 12:10:09" {
-
-		t.Fatalf(
-			"OS exam_datetime: %#v",
-			os,
-		)
-	}
-
-	if exam["id"] !=
-		"PACIENTE TESTE" {
-
-		t.Fatalf(
-			"exam.id não promovido: %#v",
-			exam,
-		)
-	}
-
-	if exam["device_or_mode"] != "Retina" {
-		t.Fatalf(
-			"device_or_mode não canonizado: %#v",
-			exam,
-		)
+	warning, _ := analysis["extraction_notes"].(map[string]any)["fallback_warning"].(string)
+	if !strings.Contains(warning, "OPENAI_API_KEY") {
+		t.Fatalf("fallback_warning %q", warning)
 	}
 }

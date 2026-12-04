@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { clinicalFlowForAnalysis, flowLabel, keratoconusStatus, pentacamReferenceDate, selectClinicalFlow } from '../src/features/protocol/clinicalFlow.ts'
+import { clinicalFlowForAnalysis, flowLabel, keratoconusStatus, selectClinicalFlow } from '../src/features/protocol/clinicalFlow.ts'
 
 const entry = (source, timestamp_lido, date_order) => ({ source, timestamp_lido, date_order })
 const analysis = (birth, entries, pentacamSources = ['pentacam.pdf']) => ({
@@ -8,6 +8,7 @@ const analysis = (birth, entries, pentacamSources = ['pentacam.pdf']) => ({
   exams: { pentacam_corneal_tomography: { source: pentacamSources } },
   verificacao_identidade: entries,
 })
+const referenceDate = (a) => clinicalFlowForAnalysis(a).referenceDate
 const flowOf = (birth, exam) => clinicalFlowForAnalysis(analysis(birth, [entry('pentacam.pdf', exam)]))
 
 // birth 2000-06-15: day before birthday vs day of birthday
@@ -34,11 +35,11 @@ test('leap-day birth', () => {
 
 test('MDY vs DMY ambiguous Pentacam timestamp', () => {
   const mk = (order) => analysis('1980-01-01', [entry('pentacam.pdf', '03/05/2026', order)])
-  assert.equal(pentacamReferenceDate(mk('MDY')), '2026-03-05')
-  assert.equal(pentacamReferenceDate(mk('DMY')), '2026-05-03')
-  assert.equal(pentacamReferenceDate(mk(undefined)), null)
-  assert.equal(pentacamReferenceDate(analysis('1980-01-01', [entry('pentacam.pdf', '11/24/2026')])), '2026-11-24')
-  assert.equal(pentacamReferenceDate(analysis('1980-01-01', [entry('pentacam.pdf', '2026-11-24 10:10')])), '2026-11-24')
+  assert.equal(referenceDate(mk('MDY')), '2026-03-05')
+  assert.equal(referenceDate(mk('DMY')), '2026-05-03')
+  assert.equal(referenceDate(mk(undefined)), null)
+  assert.equal(referenceDate(analysis('1980-01-01', [entry('pentacam.pdf', '11/24/2026')])), '2026-11-24')
+  assert.equal(referenceDate(analysis('1980-01-01', [entry('pentacam.pdf', '2026-11-24 10:10')])), '2026-11-24')
   // birthday 01 Apr: order changes the age
   const b = (order) => clinicalFlowForAnalysis(analysis('2000-04-01', [entry('pentacam.pdf', '03/05/2026', order)])).age
   assert.equal(b('MDY'), 25)
@@ -46,12 +47,21 @@ test('MDY vs DMY ambiguous Pentacam timestamp', () => {
 })
 
 test('invalid inputs give null flow', () => {
-  for (const birth of [undefined, '', 'abc', '2000-13-40', '15/06/2000']) {
+  for (const birth of [undefined, '', 'abc', '2000-13-40', '31/02/2000', '15/06/00']) {
     assert.deepEqual(flowOf(birth, '2026-01-01'), { age: null, flow: null, referenceDate: null })
   }
   assert.equal(flowOf('2000-06-15', '').flow, null)
   assert.equal(clinicalFlowForAnalysis(null).flow, null)
   assert.equal(clinicalFlowForAnalysis({ patient: { birth_date: '2000-06-15' } }).flow, null)
+})
+
+// Saved cases from before birth dates were kept ISO: reports read them as the old formatBirthDate did.
+test('legacy stored birth dates keep their age', () => {
+  for (const birth of ['2000-06-15', '15/06/2000', '06/15/2000', '15 de junho de 2000', { normalized: '2000-06-15' }, { normalized: '15/06/2000' }]) {
+    assert.deepEqual(flowOf(birth, '2026-01-01'), { age: 25, flow: 'A', referenceDate: '2026-01-01' }, JSON.stringify(birth))
+  }
+  // ambiguous digits: day first (5 June, not 6 May), as reports always showed it
+  assert.equal(flowOf('05/06/2000', '2026-06-04').age, 25)
 })
 
 test('conflicting Pentacam dates with different ages -> null; same age keeps flow', () => {
@@ -63,7 +73,7 @@ test('conflicting Pentacam dates with different ages -> null; same age keeps flo
 
 test('non-Pentacam timestamps are ignored', () => {
   const a = analysis('2000-06-15', [entry('biometria.pdf', '2026-07-01')])
-  assert.equal(pentacamReferenceDate(a), null)
+  assert.equal(referenceDate(a), null)
   assert.equal(clinicalFlowForAnalysis({ ...a, generated_on: '2026-07-01' }).flow, null)
 })
 
@@ -102,7 +112,7 @@ test('exam_at fallback', () => {
     verificacao_identidade: entries,
   })
   assert.equal(clinicalFlowForAnalysis(ex('2026-07-30T11:52:26-03:00', '')).age, 26)
-  assert.equal(pentacamReferenceDate(ex('2026-07-30T23:30:00-03:00', null)), '2026-07-30')
+  assert.equal(referenceDate(ex('2026-07-30T23:30:00-03:00', null)), '2026-07-30')
   assert.equal(clinicalFlowForAnalysis(ex('2026-07-30T11:52:26-03:00', '2026-07-30T11:53:00-03:00')).age, 26)
   assert.equal(clinicalFlowForAnalysis(ex('2026-07-30T11:52:26-03:00', '', [entry('pentacam.pdf', '2030-07-30')])).age, null)
   assert.equal(clinicalFlowForAnalysis(ex('garbage', '2026-07-30T11:52:26-03:00')).age, null)
@@ -148,9 +158,9 @@ test('item 35/45(g): day/month birth inversion records both readings without blo
   assert.equal(birthDateInversion(base('03/03/1986', 'DMY', '1986-03-03')), null)
 })
 
-test('birth_date in the display form written by normalizeSavedReport (formatBirthDate) is accepted', async () => {
+test('birth_date: ISO is the data, the long form is only for display and reads back to the same flow', async () => {
   const { clinicalFlowForAnalysis, birthDateInversion } = await import('../src/features/protocol/clinicalFlow.ts')
-  const { formatBirthDate } = await import('../src/shared/date.ts')
+  const { formatDateLong: formatBirthDate } = await import('../src/shared/date.ts')
   const a = (birth) => ({
     patient: { birth_date: birth },
     exams: { pentacam_corneal_tomography: { source: ['p.pdf'] } },
@@ -159,6 +169,7 @@ test('birth_date in the display form written by normalizeSavedReport (formatBirt
       { source: 'p.pdf', nascimento_lido: '05/03/1986', date_order: 'MDY', timestamp_lido: '04/04/2026' },
     ],
   })
+  assert.deepEqual([clinicalFlowForAnalysis(a('1986-05-03')).age, clinicalFlowForAnalysis(a('1986-05-03')).flow], [39, 'A'])
   const shown = formatBirthDate('1986-05-03')
   assert.equal(shown, '3 de maio de 1986')
   assert.deepEqual([clinicalFlowForAnalysis(a(shown)).age, clinicalFlowForAnalysis(a(shown)).flow], [39, 'A'])

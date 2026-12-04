@@ -104,7 +104,7 @@ for (const [name, input, od, os, extra = {}] of matrix) {
 test('every A/B eye decision explains itself: flow, steps with measurements, certainty', () => {
   const d = evaluateProtocol(patient({ refr: { OD: r(-3, -0.5), OS: null } }))
   assert.equal(d.flow, 'A')
-  assert.ok(d.eyes.OD.steps.some((s) => /SE/.test(s.text) && /-3,25|−3,25/.test(s.text)), JSON.stringify(d.eyes.OD.steps))
+  assert.ok(d.eyes.OD.steps.some((s) => s.text.includes('SE −3,25 D')), JSON.stringify(d.eyes.OD.steps))
   assert.ok(d.eyes.OD.steps.some((s) => /LER/.test(s.text)))
   assert.equal(d.eyes.OD.certainty, 'definitiva')
   assert.equal(d.eyes.OS.certainty, 'pendente')
@@ -159,8 +159,7 @@ test('Flow B tree trace: numbers behind each node, absent past the node where th
   const t = d.eyes.OD.flowB
   assert.equal(d.eyes.OD.conduta, PB)
   assert.deepEqual(t.refraction && [t.refraction.sph, t.refraction.cyl, t.refraction.se], [1, -0.75, 0.625])
-  assert.equal(t.cornea.apt, t.cornea.lerOk && t.cornea.ptaOk && t.cornea.kOk)
-  assert.equal(t.cornea.apt, true)
+  assert.deepEqual([t.cornea.lerOk, t.cornea.ptaOk, t.cornea.kOk, t.cornea.apt], [true, true, true, true])
   assert.deepEqual(t.range, { presbyond: true, customQ: true })
   const pending = evaluateProtocol(B({ refr: both({}) }), TODAY).eyes.OD.flowB
   assert.deepEqual(pending, { refraction: null, cornea: null, range: null })

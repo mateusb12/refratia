@@ -1,6 +1,7 @@
 import clsx from 'clsx'
 import { Check, Database, ScanText, Sparkles, UploadCloud } from 'lucide-react'
 import { formatCaseSavedTime, type SavedCase } from '../../shared/cases'
+import { classifyFilename } from '../../shared/contracts/examCatalog'
 import type { ClaudeAnonymizationPreview } from '../../shared/contracts/patient-analysis'
 import { Eyebrow, PrimaryButton, StatusBadge } from '../../shared/ui'
 import ExamProtocolChecklist from './ExamProtocolChecklist'
@@ -9,21 +10,19 @@ import IntakeCheckpointPreflight from './IntakeCheckpointPreflight'
 import IntakeFileClassification from './IntakeFileClassification'
 import IntakeProcessingProgress from './IntakeProcessingProgress'
 import { IntakeAnalysisSummary, IntakeDocumentsDebug, PatientChangePreview } from './IntakePreview'
-import { useIntakeWorkflow } from './useIntakeWorkflow'
-import { formatBirthDate } from '../../shared/date'
+import { intakeSteps, isStepAfter, type IntakeStep, useIntakeWorkflow } from './useIntakeWorkflow'
+import { formatDateLong } from '../../shared/date'
+import { formatFileSize } from '../../shared/format'
+import { MAX_UPLOAD_MB, UPLOAD_ACCEPT } from '../../shared/upload'
 
-const baseSteps = [
-  { title: 'Enviar exames', description: 'Carregar o caso' },
-  { title: 'Conferir documentos', description: 'Exames recebidos' },
-  { title: 'Conferir dados', description: 'Tipo e olho dos arquivos' },
-  { title: 'Analisar arquivos', description: 'Processamento e OCR' },
-  { title: 'Revisar relatório', description: 'Decisão médica' },
-] as const
-const claudeSteps = [
-  baseSteps[0], baseSteps[1], baseSteps[2],
-  { title: 'Conferir anonimização', description: 'Documentos protegidos' },
-  baseSteps[3], baseSteps[4],
-] as const
+const stepText: Record<IntakeStep, { title: string; description: string }> = {
+  upload: { title: 'Enviar exames', description: 'Carregar o caso' },
+  documents: { title: 'Conferir documentos', description: 'Exames recebidos' },
+  classify: { title: 'Conferir dados', description: 'Tipo e olho dos arquivos' },
+  anonymize: { title: 'Conferir anonimização', description: 'Documentos protegidos' },
+  analyze: { title: 'Analisar arquivos', description: 'Processamento e OCR' },
+  review: { title: 'Revisar relatório', description: 'Decisão médica' },
+}
 
 function ProcessSteps({ steps, current, reachedStep, maxStep, onStepChange }: { steps: ReadonlyArray<{ title: string; description: string }>; current: number; reachedStep: number; maxStep: number; onStepChange: (step: number) => void }) {
   return <ol className={clsx('mt-6 grid list-none gap-2 p-0 max-[1100px]:grid-cols-2 max-[580px]:grid-cols-1', steps.length === 6 ? 'grid-cols-6' : 'grid-cols-5')} aria-label="Etapas da análise">
@@ -57,7 +56,7 @@ function ClaudeAnonymizationReview({ preview, busy, onConfirm }: { preview: Clau
         <iframe className="h-[300px] w-full bg-white" src={file.signed_url} title={`Documento anonimizado ${file.filename}`} />
         <div className="border-t border-border p-3">
           <strong className="block truncate text-sm" title={file.filename}>{file.filename}</strong>
-          <span className="text-xs text-text-secondary">PDF rasterizado · {(file.size / 1024 / 1024).toFixed(2)} MB</span>
+          <span className="text-xs text-text-secondary">PDF rasterizado · {formatFileSize(file.size)}</span>
         </div>
       </article>)}
     </div>
@@ -81,82 +80,41 @@ export default function NewAnalysisPage({
   onOpenCase: (caseId: string) => void
 }) {
   const intake = useIntakeWorkflow(onCaseConfirmed)
-  const claudeSelected = intake.extractionEngine === 'claude'
-  const workflowStep = intake.intakePreview
-    ? intake.intakeWorkflowStep
-    : claudeSelected && intake.claudeAnonymizationPreview
-      ? 4
-      : intake.intakeFiles.length > 0 ? intake.intakeWorkflowStep : 1
-  const visibleSteps = claudeSelected ? claudeSteps : baseSteps
-  const workflowStatus = intake.intakePreview
-    ? 'Análise concluída'
-    : claudeSelected && intake.claudeAnonymizationPreview
-      ? 'Confira os documentos anonimizados'
-    : intake.intakeFiles.length > 0
-      ? intake.intakeWorkflowStep >= 4
-        ? 'Analisando arquivos'
-        : intake.intakeWorkflowStep >= 3 ? 'Confira os dados' : 'Confira os documentos'
-      : 'Envie os exames'
-  const opticalBiometryComplete = (() => {
-    const eyes = new Set(
-      Object.values(intake.intakeClassifications)
-        .filter((item) => item.examType === 'iol_calculation')
-        .map((item) => item.eye),
-    )
-    const classifiedBiometryComplete = eyes.has('AO') || (eyes.has('OD') && eyes.has('OS'))
-
-    // Keep the filename signal while the async inspection is still filling in
-    // the classifications. The individual file classifications are still
-    // required by `intakeClassificationComplete` before analysis.
-    return classifiedBiometryComplete || hasCompleteOpticalBiometry(intake.intakeFiles)
-  })()
-
   const {
-    intakeBusy,
-    identityReview,
-    intakeCheckpointBusy,
-    intakeCheckpointError,
-    intakeCheckpointStates,
-    intakeClassificationComplete,
-    intakeClassifications,
-    intakeCompletedFiles,
-    intakeElapsed,
-    intakeFileProgress,
-    intakeFiles,
-    intakeForceReprocess,
-    intakeLiveAnalysis,
-    intakeLocalPreviews,
-    intakeMessage,
-    intakePreview,
-    intakeProcessFiles,
-    intakeProgress,
-    intakeProgressFilename,
-    intakeProgressMessage,
-    intakeProgressStage,
-    intakeReachedStep,
-    intakeWorkflowStep,
-    analyzeIntake,
-    abortIntakeAnalysis,
-    confirmIntake,
-    deleteDraft,
-    goToIntakeStep,
-    replaceIntakeFiles,
-    setIntakeClassifications,
-    setIntakeFiles,
-    setIntakeForceReprocess,
-    setIntakeMessage,
-    setIntakeProcessFiles,
-    setIntakePreview,
-    claudeIdentity,
-    claudeIdentityComplete,
-    claudeIdentityLocked,
-    claudeIdentityStatus,
-    setClaudeIdentityLocked,
-    claudeStatus,
-    extractionEngine,
-    setClaudeIdentity,
-    setExtractionEngine,
+    busy, files, preview, engine, claudeStatus, anonymizationPreview, reachedStep, message, identityReview,
+    checkpointBusy, checkpointError, checkpointStates, classificationComplete, processFiles, forceReprocess,
+    progress, liveAnalysis, completedFiles, fileProgress, elapsed, reviewPreviews,
+    identity, identityComplete, identityLocked, identityStatus, identityError,
+    goToStep, selectFiles, analyze, abort, confirm, setEngine, setIdentity, unlockIdentity,
   } = intake
+  const claudeSelected = engine === 'claude'
+  const visibleSteps = intakeSteps(engine)
+  // Displayed number: position among this engine's steps (Claude inserts 'anonymize' as the 4th).
+  const stepNumber = (step: IntakeStep) => visibleSteps.filter((visible) => !isStepAfter(visible, step)).length
+  const workflowStep: IntakeStep = preview
+    ? intake.step
+    : claudeSelected && anonymizationPreview
+      ? 'anonymize'
+      : files.length > 0 ? intake.step : 'upload'
+  const beforeClassify = isStepAfter('classify', workflowStep)
+  const pastClassify = isStepAfter(workflowStep, 'classify')
+  const maxStep: IntakeStep = claudeSelected
+    ? preview ? 'analyze' : anonymizationPreview ? 'anonymize' : 'classify'
+    : isStepAfter(intake.step, 'classify') || busy || preview ? 'analyze' : files.length > 0 ? 'classify' : 'upload'
+  const workflowStatus = preview
+    ? 'Análise concluída'
+    : claudeSelected && anonymizationPreview
+      ? 'Confira os documentos anonimizados'
+    : files.length > 0
+      ? pastClassify
+        ? 'Analisando arquivos'
+        : beforeClassify ? 'Confira os documentos' : 'Confira os dados'
+      : 'Envie os exames'
+  const rawFiles = files.map(({ file }) => file)
+  // The filename signal counts too: the operator's classification may still be incomplete.
+  const opticalBiometryComplete = hasCompleteOpticalBiometry(Object.values(intake.classifications))
+    || hasCompleteOpticalBiometry(rawFiles.map((file) => classifyFilename(file.name)))
+
   const engineLabel = claudeSelected
     ? `Claude Vision — Demonstração${claudeStatus?.mode === 'fixture' ? ' (resposta gravada, sem chamada à API)' : claudeStatus?.model ? ` (${claudeStatus.model})` : ''}`
     : 'OCR atual (Tesseract)'
@@ -164,12 +122,12 @@ export default function NewAnalysisPage({
   return (
             <div className={visible ? undefined : 'hidden'}>
               <section className="mt-5 rounded-2xl border border-primary-border bg-primary-soft/30 p-6 shadow-sm max-[580px]:p-4">
-                <Eyebrow>{workflowStep >= 3 ? 'CONFERIR DADOS' : 'IMPORTAR EXAMES'}</Eyebrow>
+                <Eyebrow>{!beforeClassify ? 'CONFERIR DADOS' : 'IMPORTAR EXAMES'}</Eyebrow>
                 <h2 className="mb-0 mt-1 font-display text-xl">
-                  {workflowStep >= 3 ? 'Confirme os dados dos arquivos' : 'Envie os arquivos do paciente'}
+                  {!beforeClassify ? 'Confirme os dados dos arquivos' : 'Envie os arquivos do paciente'}
                 </h2>
                 <p className="mb-0 mt-1.5 text-sm leading-relaxed text-text-secondary">
-                  {workflowStep >= 3
+                  {!beforeClassify
                     ? 'Revise o tipo e o olho de cada arquivo antes de iniciar a análise.'
                     : 'Após a análise, o sistema identifica o paciente e mostra exatamente o que será criado, adicionado ou alterado antes da confirmação.'}
                 </p>
@@ -179,104 +137,83 @@ export default function NewAnalysisPage({
                       <Eyebrow>ETAPA ATUAL</Eyebrow>
                       <p className="mb-0 mt-1 text-sm font-semibold text-text-primary">{workflowStatus}</p>
                     </div>
-                    <StatusBadge tone={workflowStep === 2 ? 'warning' : workflowStep >= 4 ? 'success' : 'neutral'}>
-                      Etapa {Math.min(workflowStep, visibleSteps.length)} de {visibleSteps.length}
+                    <StatusBadge tone={workflowStep === 'documents' ? 'warning' : pastClassify ? 'success' : 'neutral'}>
+                      Etapa {stepNumber(workflowStep)} de {visibleSteps.length}
                     </StatusBadge>
                   </div>
                   <ProcessSteps
-                    steps={visibleSteps}
-                    current={workflowStep}
-                    maxStep={claudeSelected
-                      ? intakePreview ? 5 : intake.claudeAnonymizationPreview ? 4 : 3
-                      : intakeWorkflowStep >= 4 || intakeBusy || intakePreview
-                        ? 4
-                        : intakeFiles.length > 0
-                          ? 3
-                          : 1}
-                    reachedStep={intakeReachedStep}
-                    onStepChange={goToIntakeStep}
+                    steps={visibleSteps.map((step) => stepText[step])}
+                    current={stepNumber(workflowStep)}
+                    maxStep={stepNumber(maxStep)}
+                    reachedStep={stepNumber(reachedStep)}
+                    onStepChange={(number) => goToStep(visibleSteps[number - 1])}
                   />
                 </div>
-                {workflowStep < 3 && <label
+                {beforeClassify && <label
                   className="mt-5 flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-primary/40 bg-surface p-8 text-center hover:border-primary max-[580px]:p-6"
                   onDragOver={(event) => event.preventDefault()}
                   onDrop={(event) => {
                     event.preventDefault()
-                    void deleteDraft(intakePreview)
-                    replaceIntakeFiles(Array.from(event.dataTransfer.files))
-                    setIntakePreview(null)
-                    setIntakeMessage('')
+                    void selectFiles(Array.from(event.dataTransfer.files))
                   }}
                 >
                   <UploadCloud className="text-primary" size={30} />
                   <strong className="mt-3 text-sm">Arraste os arquivos aqui ou clique para selecionar</strong>
-                  <span className="mt-1 text-xs text-text-muted">PDF, DOC, DOCX, XLS, XLSX, JPG e PNG · até 20 MB por arquivo</span>
+                  <span className="mt-1 text-xs text-text-muted">PDF, DOC, DOCX, XLS, XLSX, JPG e PNG · até {MAX_UPLOAD_MB} MB por arquivo</span>
                   <input
-                    accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png"
+                    accept={UPLOAD_ACCEPT}
                     className="sr-only"
                     multiple
-                    onChange={(event) => {
-                      void deleteDraft(intakePreview)
-                      replaceIntakeFiles(Array.from(event.target.files ?? []))
-                      setIntakePreview(null)
-                      setIntakeMessage('')
-                    }}
+                    onChange={(event) => { void selectFiles(Array.from(event.target.files ?? [])) }}
                     type="file"
                   />
                 </label>}
-                {intakeFiles.length > 0 && (
+                {files.length > 0 && (
                   <div className="mt-4 rounded-xl border border-border bg-surface p-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <strong className="text-sm">
-                        {intakeFiles.length} arquivo(s) {workflowStep >= 4 ? 'em análise' : 'selecionado(s)'}
+                        {files.length} arquivo(s) {pastClassify ? 'em análise' : 'selecionado(s)'}
                       </strong>
                       <div className="flex items-center gap-2">
-                        {intakeBusy && (
+                        {busy && (
                           <button
                             className="rounded-xl border border-danger/40 bg-danger-soft px-4 py-2.5 text-sm font-bold text-danger hover:border-danger/70"
-                            onClick={abortIntakeAnalysis}
+                            onClick={abort}
                             type="button"
                           >
                             Cancelar análise
                           </button>
                         )}
 
-                        {workflowStep < 4 && <PrimaryButton
+                        {!pastClassify && <PrimaryButton
                           disabled={
-                            workflowStep < 3
+                            beforeClassify
                               ? !opticalBiometryComplete
-                              : intakeBusy ||
-                                intakeCheckpointBusy ||
-                                !intakeClassificationComplete ||
+                              : busy ||
+                                checkpointBusy ||
+                                !classificationComplete ||
                                 !opticalBiometryComplete ||
-                                (claudeSelected && (!claudeStatus?.available || !claudeIdentityComplete || claudeIdentityStatus === 'reading'))
+                                (claudeSelected && (!claudeStatus?.available || !identityComplete || identityStatus === 'reading'))
                           }
                           onClick={() => {
-                            if (workflowStep < 3) {
-                              if (!opticalBiometryComplete) {
-                                setIntakeMessage('Envie a biometria óptica (EyeSuite) completa — AO ou OD e OS — antes de continuar para a análise.')
-                                return
-                              }
-                              goToIntakeStep(3)
-                              return
-                            }
-                            void analyzeIntake()
+                            if (beforeClassify) goToStep('classify')
+                            else void analyze()
                           }}
                         >
-                          {workflowStep < 3
+                          {beforeClassify
                             ? 'Próxima etapa'
-                            : intakeBusy
+                            : busy
                             ? 'Analisando…'
-                            : intakeCheckpointBusy
+                            : checkpointBusy
                               ? 'Verificando arquivos…'
-                              : intakeForceReprocess
+                              : forceReprocess
                                 ? 'Reprocessar arquivos'
                                 : 'Analisar arquivos'}
                         </PrimaryButton>}
                       </div>
                     </div>
-                    {workflowStep === 3 && (
-                    <fieldset className="mt-4 rounded-xl border border-border bg-surface-muted/40 p-4" disabled={intakeBusy}>
+                    {workflowStep === 'classify' && (
+                    <fieldset className="mt-4 rounded-xl border border-border bg-surface-muted/40 p-4" disabled={busy}>
                       <legend className="px-1 text-xs font-bold uppercase tracking-[0.12em] text-text-secondary">Motor de extração</legend>
                       <div className="flex flex-wrap gap-3" role="radiogroup" aria-label="Motor de extração">
                         {([
@@ -284,15 +221,15 @@ export default function NewAnalysisPage({
                           ['claude', 'Claude Vision — Demonstração', Sparkles, Boolean(claudeStatus?.available)],
                         ] as const).map(([value, label, Icon, enabled]) => (
                           <button
-                            aria-checked={extractionEngine === value}
+                            aria-checked={engine === value}
                             className={clsx(
                               'flex h-32 w-40 flex-col items-center justify-center gap-3 rounded-xl border p-3 text-center text-xs font-bold',
-                              extractionEngine === value ? 'border-primary bg-primary-soft text-primary' : 'border-border bg-surface text-text-secondary hover:border-primary',
+                              engine === value ? 'border-primary bg-primary-soft text-primary' : 'border-border bg-surface text-text-secondary hover:border-primary',
                               !enabled && 'cursor-not-allowed opacity-50',
                             )}
                             disabled={!enabled}
                             key={value}
-                            onClick={() => setExtractionEngine(value)}
+                            onClick={() => setEngine(value)}
                             role="radio"
                             type="button"
                           >
@@ -315,38 +252,41 @@ export default function NewAnalysisPage({
                           </p>
                           <div className="flex items-center justify-between gap-3">
                             <p className="m-0 text-xs text-text-secondary">
-                              Identificação do paciente ({claudeIdentityStatus === 'reading'
+                              Identificação do paciente ({identityStatus === 'reading'
                                 ? 'lendo o EyeSuite original por OCR local…'
-                                : claudeIdentityStatus === 'read'
+                                : identityStatus === 'read'
                                   ? 'lida do EyeSuite original por OCR local'
-                                  : claudeIdentityStatus === 'failed'
+                                  : identityStatus === 'failed'
                                     ? 'OCR local não leu o EyeSuite; preencha ou deixe vazio'
                                     : 'lida localmente do EyeSuite'}; nunca é enviada ao Claude):
                             </p>
-                            {claudeIdentityLocked && (
-                              <button className="rounded-lg border border-border px-3 py-1 text-xs font-semibold" onClick={() => setClaudeIdentityLocked(false)} type="button">
+                            {identityLocked && (
+                              <button className="rounded-lg border border-border px-3 py-1 text-xs font-semibold" onClick={unlockIdentity} type="button">
                                 Editar
                               </button>
                             )}
                           </div>
+                          {identityStatus === 'failed' && identityError && (
+                            <p className="m-0 text-xs text-warning" role="status">{identityError}</p>
+                          )}
                           <div className="grid gap-3 sm:grid-cols-2">
                             <label className="grid gap-1 text-xs font-semibold">
                               Nome completo
-                              {claudeIdentityStatus === 'reading' ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
+                              {identityStatus === 'reading' ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
                                 className="rounded-lg border border-border bg-surface px-3 py-2 text-sm read-only:cursor-not-allowed read-only:opacity-70"
-                                onChange={(event) => setClaudeIdentity((current) => ({ ...current, fullName: event.target.value }))}
-                                readOnly={claudeIdentityLocked}
-                                value={claudeIdentity.fullName}
+                                onChange={(event) => setIdentity({ fullName: event.target.value })}
+                                readOnly={identityLocked}
+                                value={identity.fullName}
                               />}
                             </label>
                             <label className="grid gap-1 text-xs font-semibold">
                               Data de nascimento
-                              {claudeIdentityStatus === 'reading' ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
+                              {identityStatus === 'reading' ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
                                 className="rounded-lg border border-border bg-surface px-3 py-2 text-sm read-only:cursor-not-allowed read-only:opacity-70"
-                                onChange={(event) => setClaudeIdentity((current) => ({ ...current, birthDate: event.target.value }))}
-                                readOnly={claudeIdentityLocked}
+                                onChange={(event) => setIdentity({ birthDate: event.target.value })}
+                                readOnly={identityLocked}
                                 type="date"
-                                value={claudeIdentity.birthDate}
+                                value={identity.birthDate}
                               />}
                             </label>
                           </div>
@@ -354,77 +294,70 @@ export default function NewAnalysisPage({
                       )}
                     </fieldset>
                     )}
-                    {workflowStep < 3 && <ExamProtocolChecklist files={intakeFiles} />}
+                    {beforeClassify && <ExamProtocolChecklist files={rawFiles} />}
 
-                    {workflowStep < 4 && !opticalBiometryComplete && (
+                    {!pastClassify && !opticalBiometryComplete && (
                       <p className="mb-0 mt-3 rounded-lg border border-danger/30 bg-danger-soft p-3 text-sm font-semibold text-danger" role="alert">
                         A análise está bloqueada: a biometria óptica (EyeSuite) é obrigatória. Envie um arquivo AO ou os arquivos OD e OS para liberar a próxima etapa.
                       </p>
                     )}
 
-                    {workflowStep === 3 && <>
+                    {workflowStep === 'classify' && <>
                     <IntakeFileClassification
-                      files={intakeFiles}
-                      localPreviews={intakeLocalPreviews}
-                      onChange={setIntakeClassifications}
-                      onRemove={(file) => {
-                        void deleteDraft(intakePreview)
-                        setIntakeFiles((files) => files.filter((currentFile) => currentFile !== file))
-                        setIntakePreview(null)
-                      }}
-                      value={intakeClassifications}
+                      classifications={intake.classifications}
+                      error={intake.inspectionError}
+                      files={files}
+                      inspections={intake.inspections}
+                      loading={intake.inspectionLoading}
+                      onClassify={intake.setClassification}
+                      onRemove={intake.removeFile}
                     />
 
-                    {!intakeClassificationComplete && (
+                    {!classificationComplete && (
                       <p className="mb-0 mt-3 text-xs text-warning">
                         Confirme o tipo e o olho de todos os arquivos para liberar a verificação de processamento.
                       </p>
                     )}
 
 
-                    {intakeClassificationComplete && !claudeSelected && (
+                    {classificationComplete && !claudeSelected && (
                       <IntakeCheckpointPreflight
-                        checking={intakeCheckpointBusy}
-                        disabled={intakeBusy}
-                        error={intakeCheckpointError}
-                        files={intakeFiles}
-                        forceReprocess={intakeForceReprocess}
-                        onProcessFilesChange={(key, value) => {
-                          setIntakeProcessFiles((current) => ({
-                            ...current,
-                            [key]: value,
-                          }))
-                        }}
-                        onForceReprocessChange={setIntakeForceReprocess}
-                        processFiles={intakeProcessFiles}
-                        states={intakeCheckpointStates}
+                        checking={checkpointBusy}
+                        disabled={busy}
+                        error={checkpointError}
+                        files={files}
+                        forceReprocess={forceReprocess}
+                        onProcessFilesChange={intake.setProcessFile}
+                        onForceReprocessChange={intake.setForceReprocess}
+                        processFiles={processFiles}
+                        states={checkpointStates}
                       />
                     )}
                     </>}
 
-                    {workflowStep === 4 && claudeSelected && intake.claudeAnonymizationPreview && (
+                    {workflowStep === 'anonymize' && anonymizationPreview && (
                       <ClaudeAnonymizationReview
-                        busy={intakeBusy}
-                        onConfirm={() => { void analyzeIntake() }}
-                        preview={intake.claudeAnonymizationPreview}
+                        busy={busy}
+                        onConfirm={() => { void analyze() }}
+                        preview={anonymizationPreview}
                       />
                     )}
 
-                    {workflowStep >= 4 && intakeBusy && (
+                    {pastClassify && busy && (
                       <p className="mb-0 mt-4 text-xs font-bold text-text-secondary" data-testid="extraction-engine">Motor: {engineLabel}</p>
                     )}
-                    {workflowStep >= 4 && intakeBusy && (
+                    {pastClassify && busy && (
                       <IntakeProcessingProgress
-                        elapsedSeconds={intakeElapsed}
-                        fileProgress={intakeFileProgress}
-                        files={intakeFiles}
-                        overallFilename={intakeProgressFilename}
-                        overallMessage={intakeProgressMessage}
-                        overallProgress={intakeProgress}
-                        overallStage={intakeProgressStage}
+                        elapsedSeconds={elapsed}
+                        fileProgress={fileProgress}
+                        files={rawFiles}
+                        overallFilename={progress.filename}
+                        overallMessage={progress.message}
+                        overallProgress={progress.percent}
+                        overallStage={progress.stage}
                       />
                     )}
-                    {workflowStep >= 4 && intakeLiveAnalysis && (
+                    {pastClassify && liveAnalysis && (
                       <div className="mt-4 rounded-xl border border-success/40 bg-success-soft p-4">
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div>
@@ -438,13 +371,13 @@ export default function NewAnalysisPage({
                           </div>
 
                           <span className="rounded-full border border-success/30 bg-surface px-3 py-1 text-xs font-bold text-success">
-                            {intakeCompletedFiles.length} processado(s)
+                            {completedFiles.length} processado(s)
                           </span>
                         </div>
 
-                        {intakeCompletedFiles.length > 0 && (
+                        {completedFiles.length > 0 && (
                           <div className="mt-4 grid gap-2 sm:grid-cols-2">
-                            {intakeCompletedFiles.map((filename) => (
+                            {completedFiles.map((filename) => (
                               <div
                                 className="flex min-w-0 items-center gap-3 rounded-lg border border-success/20 bg-surface/70 px-3 py-2"
                                 key={filename}
@@ -472,73 +405,73 @@ export default function NewAnalysisPage({
 
                         <div className="mt-4 border-t border-success/20 pt-4">
                           <IntakeAnalysisSummary
-                            analysis={intakeLiveAnalysis}
+                            analysis={liveAnalysis}
                           />
                         </div>
                       </div>
                     )}
                   </div>
                 )}
-                {intakePreview && (
+                {preview && (
                   <div className="mt-4 rounded-xl border border-success/30 bg-success-soft p-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div>
                         <strong className="text-sm">
-                          {intakePreview.patientMatch.status === 'existing'
+                          {preview.patientMatch.status === 'existing'
                             ? 'Paciente já cadastrado'
-                            : intakePreview.patientMatch.status === 'new'
+                            : preview.patientMatch.status === 'new'
                               ? 'Novo paciente'
                               : 'Identidade precisa de revisão'}
                         </strong>
                         <p className="mb-0 mt-1 text-sm font-semibold text-text-primary">
-                          {intakePreview.patientMatch.status === 'existing'
-                            ? intakePreview.patientMatch.patientName
-                              ?? intakePreview.analysis.patient?.full_name
+                          {preview.patientMatch.status === 'existing'
+                            ? preview.patientMatch.patientName
+                              ?? preview.analysis.patient?.full_name
                               ?? 'Paciente não identificado'
-                            : intakePreview.analysis.patient?.full_name
+                            : preview.analysis.patient?.full_name
                               ?? 'Paciente não identificado'}
                         </p>
                         <p className="mb-0 mt-1 text-xs text-text-secondary">
-                          {formatBirthDate(intakePreview.analysis.patient?.birth_date)}
+                          {formatDateLong(preview.analysis.patient?.birth_date)}
                           {' · '}
-                          {Object.keys(intakePreview.analysis.exams ?? {}).length} tipo(s) de exame
-                          {intakePreview.patientMatch.status === 'existing'
-                            ? ` · ${intakePreview.patientMatch.caseId}`
+                          {Object.keys(preview.analysis.exams ?? {}).length} tipo(s) de exame
+                          {preview.patientMatch.status === 'existing'
+                            ? ` · ${preview.patientMatch.caseId}`
                             : ''}
                         </p>
                       </div>
                       <StatusBadge tone="success">
-                        {intakePreview.patientMatch.status === 'existing'
+                        {preview.patientMatch.status === 'existing'
                           ? 'Atualização'
-                          : intakePreview.patientMatch.status === 'new'
+                          : preview.patientMatch.status === 'new'
                             ? 'Novo cadastro'
                             : 'Revisar identidade'}
                       </StatusBadge>
                     </div>
 
                     <p className="mb-0 mt-2 text-sm leading-relaxed text-text-secondary">
-                      {intakePreview.patientMatch.status === 'existing'
+                      {preview.patientMatch.status === 'existing'
                         ? 'Os exames enviados serão incorporados ao registro existente somente após sua confirmação.'
-                        : intakePreview.patientMatch.status === 'new'
+                        : preview.patientMatch.status === 'new'
                           ? 'Este paciente ainda não possui um caso correspondente e será criado somente após sua confirmação.'
                           : 'Não foi possível determinar com segurança se este paciente já possui cadastro. Revise a identidade antes de confirmar.'}
                     </p>
 
-                    <ClaudeUsageCard notes={intakePreview.analysis.extraction_notes} />
-                    <PatientChangePreview preview={intakePreview} />
-                    <IntakeDocumentsDebug localPreviews={intakeLocalPreviews} preview={intakePreview} />
-                    <IntakeAnalysisSummary analysis={intakePreview.analysis} showOverview={false} showFallbackWarning={false} />
+                    <ClaudeUsageCard notes={preview.analysis.extraction_notes} />
+                    <PatientChangePreview preview={preview} />
+                    <IntakeDocumentsDebug localPreviews={reviewPreviews} preview={preview} />
+                    <IntakeAnalysisSummary analysis={preview.analysis} showOverview={false} showFallbackWarning={false} />
                     <details className="mt-4 rounded-lg border border-border bg-surface">
                       <summary className="cursor-pointer px-3 py-2 text-xs font-bold text-primary">Ver JSON completo (debug)</summary>
-                      <pre className="m-0 max-h-[520px] overflow-auto border-t border-border p-3 text-xs leading-relaxed text-text-secondary">{JSON.stringify(intakePreview.analysis, null, 2)}</pre>
+                      <pre className="m-0 max-h-[520px] overflow-auto border-t border-border p-3 text-xs leading-relaxed text-text-secondary">{JSON.stringify(preview.analysis, null, 2)}</pre>
                     </details>
                     <div className="mt-5">
-                      <PrimaryButton className="min-h-16 w-full max-w-md !bg-[#287f69] px-8 py-4 text-xl font-extrabold tracking-wide hover:enabled:!bg-[#1f6d5a]" disabled={intakeBusy} onClick={() => confirmIntake()}>
-                        {intakeBusy
+                      <PrimaryButton className="min-h-16 w-full max-w-md !bg-[#287f69] px-8 py-4 text-xl font-extrabold tracking-wide hover:enabled:!bg-[#1f6d5a]" disabled={busy} onClick={() => confirm()}>
+                        {busy
                           ? 'Salvando…'
-                          : intakePreview.patientMatch.status === 'existing'
+                          : preview.patientMatch.status === 'existing'
                             ? 'Atualizar paciente'
-                            : intakePreview.patientMatch.status === 'new'
+                            : preview.patientMatch.status === 'new'
                               ? 'Criar paciente'
                               : 'Revisar identidade'}
                       </PrimaryButton>
@@ -549,15 +482,15 @@ export default function NewAnalysisPage({
                         {identityReview.map((candidate) => (
                           <div key={candidate.caseId} className="mt-2 flex flex-wrap items-center gap-3">
                             <span>{candidate.name} · {candidate.caseId}</span>
-                            <button className="rounded border border-border px-3 py-1 font-bold" disabled={intakeBusy} onClick={() => confirmIntake({ action: 'existing', caseId: candidate.caseId })} type="button">Mesma pessoa: incorporar</button>
+                            <button className="rounded border border-border px-3 py-1 font-bold" disabled={busy} onClick={() => confirm({ action: 'existing', caseId: candidate.caseId })} type="button">Mesma pessoa: incorporar</button>
                           </div>
                         ))}
-                        <button className="mt-3 rounded border border-border px-3 py-1 font-bold" disabled={intakeBusy} onClick={() => confirmIntake({ action: 'new' })} type="button">Pessoa diferente: criar novo paciente</button>
+                        <button className="mt-3 rounded border border-border px-3 py-1 font-bold" disabled={busy} onClick={() => confirm({ action: 'new' })} type="button">Pessoa diferente: criar novo paciente</button>
                       </div>
                     )}
                   </div>
                 )}
-                {intakeMessage && <p aria-live="assertive" className="mb-0 mt-3 whitespace-pre-wrap rounded-lg border border-danger/30 bg-danger-soft p-3 text-sm font-semibold text-danger">{intakeMessage}</p>}
+                {message && <p aria-live="assertive" className="mb-0 mt-3 whitespace-pre-wrap rounded-lg border border-danger/30 bg-danger-soft p-3 text-sm font-semibold text-danger">{message}</p>}
               </section>
               <section className="mt-5 rounded-2xl border border-border bg-surface p-6 shadow-sm max-[580px]:p-4">
                 <div className="flex items-start justify-between gap-4">

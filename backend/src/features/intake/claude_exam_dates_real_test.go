@@ -4,18 +4,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // The anonymizer hides exam dates from Claude; they must come back from the
 // local read of the original files (age and flow depend on them).
 func TestClaudeLocalExamDatesOnRealPentacam(t *testing.T) {
-	if testing.Short() {
-		t.Skip("slow: OCR of real documents")
-	}
-	files, _ := filepath.Glob("../../../../frontend/data/creso-aversa/PENTACAM*.pdf")
-	if len(files) == 0 {
-		t.Skip("no local documents")
-	}
+	files := testcorpus.Glob(t, "creso-aversa/PENTACAM*.pdf")
 	originals := []UploadedFile{}
 	entries := []any{}
 	for _, path := range files {
@@ -28,7 +24,7 @@ func TestClaudeLocalExamDatesOnRealPentacam(t *testing.T) {
 		entries = append(entries, map[string]any{"source": name, "timestamp_lido": "15:43:05", "date_order": "MDY"})
 	}
 	analysis := map[string]any{"verificacao_identidade": entries}
-	claudeLocalExamDates(t.Context(), originals, analysis)
+	claudeLocalExamDates(t.Context(), originals, analysis, nil)
 	for _, raw := range entries {
 		entry := raw.(map[string]any)
 		if !anonymizerDate.MatchString(entry["timestamp_lido"].(string)) {

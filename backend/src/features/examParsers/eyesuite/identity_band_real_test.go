@@ -4,30 +4,23 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // The header-band OCR must read the same identity as the full-page OCR.
 func TestExtractIdentityBandMatchesFullPage(t *testing.T) {
-	files, _ := filepath.Glob("../../../../../frontend/data/*/EYESUITE*.pdf")
-	if len(files) == 0 {
-		t.Skip("no local EyeSuite documents")
-	}
+	files := testcorpus.Glob(t, "*/EYESUITE*.pdf")
 	for _, path := range files {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		start := time.Now()
 		full, err := ExtractPDF(t.Context(), data)
-		fullTime := time.Since(start)
 		if err != nil || full.Identity == nil {
-			t.Logf("%s: full page has no identity, skipped", filepath.Base(path))
-			continue
+			t.Fatalf("%s: full page read no identity: %v", filepath.Base(path), err)
 		}
-		start = time.Now()
 		band, err := ExtractIdentity(t.Context(), data)
-		t.Logf("%s: full page %v, header band %v", filepath.Base(path), fullTime, time.Since(start))
 		if err != nil {
 			t.Fatalf("%s: %v", filepath.Base(path), err)
 		}

@@ -1,25 +1,18 @@
 package intake
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
-	"mime/multipart"
 	"net/http"
-	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gorm.io/gorm"
 
 	"refratia/backend/src/features/fileIdentification/classification"
@@ -27,17 +20,14 @@ import (
 	"refratia/backend/src/features/persistence/cases"
 	"refratia/backend/src/features/persistence/exams"
 	patientfeature "refratia/backend/src/features/persistence/patient"
-	"refratia/backend/src/shared/database"
+	"refratia/backend/src/shared/caselayout"
+	"refratia/backend/src/shared/config"
+	"refratia/backend/src/shared/examtype"
 	"refratia/backend/src/shared/fileStorage"
 	"refratia/backend/src/shared/httpresponse"
 	"refratia/backend/src/shared/parallelwork"
 	"refratia/backend/src/shared/profiling"
 	progress "refratia/backend/src/shared/progress"
-)
-
-const (
-	maxFileSize   = 20 << 20
-	maxIntakeSize = 50 << 20
 )
 
 type storedIntake struct {
@@ -46,12 +36,12 @@ type storedIntake struct {
 	Analysis  map[string]any `json:"analysis"`
 }
 
-// Handler serves the intake routes that need SQL.
+// Handler serves the intake routes that need SQL or storage.
 type Handler struct {
 	Database *gorm.DB
-	// afterGarageWrites is a test seam: it runs inside the commit transaction after
-	// the Garage writes and before the SQL rows, so tests can fail that step.
-	afterGarageWrites func() error
+	Storage  *fileStorage.Repository
+	OpenAI   config.OpenAI
+	Claude   config.Claude
 }
 
 type intakeError struct {
@@ -117,8 +107,19 @@ func InspectIntakeHandler(responseWriter http.ResponseWriter, request *http.Requ
 		return
 	}
 
-	responseWriter.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(responseWriter).Encode(map[string]any{"files": result})
+	httpresponse.WriteJSON(responseWriter, http.StatusOK, map[string]any{"files": result})
+}
+
+// analyzeRequest is a validated POST /api/intakes/analyze.
+type analyzeRequest struct {
+	files []UploadedFile
+	// reusable: the SHA-256 whose stored result may be reused (nil: all).
+	reusable      map[string]bool
+	force         bool
+	engine        string // "ocr" or "claude"
+	phase         string // claude only: "identity", "anonymize" or "" (extract)
+	localIdentity LocalIdentity
+	claudeStatus  ClaudeVisionStatus
 }
 
 func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request *http.Request) {
@@ -126,329 +127,213 @@ func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request
 		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-
 	phases := profiling.StartPhases(request.Context(), "analyze")
 	defer phases.End()
 	phases.Next("read_uploads")
 
-	headers, requestError := intakeHeaders(responseWriter, request)
-	if requestError != nil {
-		httpresponse.WriteError(responseWriter, requestError.status, requestError.message)
+	files, ok := ReadUploads(responseWriter, request)
+	if !ok {
 		return
 	}
-
 	defer request.MultipartForm.RemoveAll()
-
-	files, readErr := readIntakeFiles(headers)
-	if readErr != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"não foi possível ler um dos arquivos",
-		)
-		return
-	}
-
-	classifications, classificationErr := classification.ParseClassifications(
-		request.MultipartForm.Value["classifications"],
-	)
-	if classificationErr != nil {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusBadRequest,
-			"classificação de arquivos inválida",
-		)
-		return
-	}
-
-	var processFiles map[string]bool
-	if rawProcess := request.MultipartForm.Value["processFiles"]; len(rawProcess) > 0 {
-		var sha256Values []string
-		if errorValue := json.Unmarshal([]byte(rawProcess[0]), &sha256Values); errorValue != nil {
-			httpresponse.WriteError(responseWriter, http.StatusBadRequest, "seleção de processamento inválida")
-			return
-		}
-
-		processFiles = make(map[string]bool, len(sha256Values))
-		for _, sha256Value := range sha256Values {
-			processFiles[sha256Value] = true
-		}
-	}
-
-	for index := range files {
-		fileClassification, ok := classifications[files[index].Metadata.SHA256]
-		if ok {
-			files[index].Metadata.ExamType = fileClassification.ExamType
-			files[index].Metadata.Eye = fileClassification.Eye
-			continue
-		}
-
-		// O filename é um fallback seguro para o novo padrão de nomenclatura.
-		// Uma classificação manual enviada pelo frontend sempre tem prioridade.
-		if examType, eye, filenameOK := classification.CanonicalClassificationFromFilename(
-			files[index].Metadata.Filename,
-		); filenameOK {
-			// Metadata.ExamType usa o mesmo vocabulário (rótulo) da classificação
-			// explícita do frontend; o fallback devolvia a chave do contrato (F14).
-			if label, labelOK := classification.ExamTypeFromContract(examType); labelOK {
-				examType = label
-			}
-			files[index].Metadata.ExamType = examType
-			files[index].Metadata.Eye = eye
-		}
-	}
-
-	// D11: o backend não persiste arquivo sem exame+olho (antes só a UI exigia).
-	unclassified := make([]string, 0)
-	for _, file := range files {
-		if file.Metadata.ExamType == "" || file.Metadata.Eye == "" {
-			unclassified = append(unclassified, file.Metadata.Filename)
-		}
-	}
-	if len(unclassified) > 0 {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusUnprocessableEntity,
-			"classifique exame e lateralidade de todos os arquivos: "+strings.Join(unclassified, ", "),
-		)
-		return
-	}
-
-	// Extraction engine: OCR (default) or the optional Claude Vision demo, which
-	// attaches the patient identity locally: typed by the operator, or else read
-	// by the local OCR from the original EyeSuite (the documents are anonymized).
-	engine := request.FormValue("engine")
-	var localIdentity LocalIdentity
-	switch engine {
-	case "", "ocr":
-		engine = "ocr"
-	case "claude":
-		if status := claudeVisionStatus(); !status.Available {
-			httpresponse.WriteError(responseWriter, http.StatusServiceUnavailable, "Claude Vision indisponível: "+status.Reason)
-			return
-		}
-		localIdentity = LocalIdentity{
-			FullName:  strings.TrimSpace(request.FormValue("patientName")),
-			BirthDate: strings.TrimSpace(request.FormValue("patientBirthDate")),
-		}
-		typed := localIdentity.FullName != "" || localIdentity.BirthDate != ""
-		if _, err := time.Parse("2006-01-02", localIdentity.BirthDate); typed && (err != nil || localIdentity.FullName == "") {
-			httpresponse.WriteError(responseWriter, http.StatusUnprocessableEntity, "Claude Vision: informe nome e data de nascimento (AAAA-MM-DD) juntos, ou deixe ambos vazios para leitura local do EyeSuite")
-			return
-		}
-	default:
-		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "motor de extração desconhecido")
-		return
-	}
-
-	if !hasCompleteOpticalBiometry(files) {
-		httpresponse.WriteError(
-			responseWriter,
-			http.StatusUnprocessableEntity,
-			"biometria óptica (EyeSuite) obrigatória: envie AO ou os arquivos OD e OS",
-		)
+	input, inputError := handler.readAnalyzeRequest(request, files)
+	if inputError != nil {
+		httpresponse.WriteError(responseWriter, inputError.status, inputError.message)
 		return
 	}
 
 	requestContext := request.Context()
 	var stream *progressTracking.Stream
-
 	if request.URL.Query().Get("stream") == "1" {
 		var ok bool
-
-		stream, ok = progressTracking.NewStream(responseWriter)
-		if !ok {
-			httpresponse.WriteError(
-				responseWriter,
-				http.StatusInternalServerError,
-				"stream de progresso indisponível",
-			)
+		if stream, ok = progressTracking.NewStream(responseWriter); !ok {
+			httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "stream de progresso indisponível")
 			return
 		}
-
-		requestContext = progress.WithReporter(
-			requestContext,
-			stream.Report,
-		)
-
-		// Anonymize is a short pre-step, not a reconnectable analysis run.
-		if request.URL.Query().Get("phase") != "anonymize" {
-			stream.Attach(progressTracking.From(requestContext))
-		}
-
-		progress.Report(
-			requestContext,
-			4,
-			"upload",
-			"Arquivos recebidos",
-		)
+		requestContext = progress.WithReporter(requestContext, stream.Emit)
+		stream.Attach(progressTracking.From(requestContext)) // no-op unless a detached analyze run
+		progress.Report(requestContext, 4, "upload", "Arquivos recebidos")
 	}
-
-	fail := func(status int, message string) {
+	fail := func(failure *intakeError) {
 		if stream != nil {
-			progressTracking.From(requestContext).Fail(status, message)
-			stream.WriteError(status, message)
+			progressTracking.From(requestContext).Fail(failure.status, failure.message)
+			stream.WriteError(failure.status, failure.message)
 			return
 		}
-
-		httpresponse.WriteError(responseWriter, status, message)
+		httpresponse.WriteError(responseWriter, failure.status, failure.message)
 	}
-
-	phases.Next("storage_client")
-	client, storageClientError :=
-		fileStorage.New(requestContext)
-
-	if storageClientError != nil {
-		fail(
-			http.StatusInternalServerError,
-			"storage indisponível",
-		)
-		return
+	respond := func(payload any) {
+		if stream != nil {
+			stream.WriteResult(payload)
+			return
+		}
+		httpresponse.WriteJSON(responseWriter, http.StatusOK, payload)
 	}
+	client := handler.Storage
 
 	phases.Next("cleanup_drafts")
-	cleanupExpiredDrafts(
-		requestContext,
-		client,
-	)
+	cleanupExpiredDrafts(requestContext, client)
 
-	var claudeFiles []UploadedFile
-	if engine == "claude" {
-		phase := request.URL.Query().Get("phase")
-		if phase == "identity" {
-			// Pre-fill for the operator: local OCR of the original EyeSuite only.
-			identity, _, identityErr := claudePatientIdentity(requestContext, files, LocalIdentity{})
-			if identityErr != nil {
-				fail(http.StatusUnprocessableEntity, identityErr.Error())
-				return
-			}
-			patient, _ := identity["patient"].(map[string]any)
-			responseWriter.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(responseWriter).Encode(map[string]any{"fullName": patient["full_name"], "birthDate": patient["birth_date"]})
-			return
-		}
-		if phase == "anonymize" {
-			token := "anon-" + randomToken()
-			anonymous, anonymizationErr := anonymizeClaudeFiles(requestContext, client, files, token)
-			if anonymizationErr != nil {
-				fail(http.StatusUnprocessableEntity, anonymizationErr.Error())
-				return
-			}
-			if err := saveAnonymizationManifest(requestContext, client, token, anonymous); err != nil {
-				fail(http.StatusBadGateway, "não foi possível guardar a conferência de anonimização")
-				return
-			}
-			preview, err := anonymizationPreview(requestContext, token, anonymous)
-			if err != nil {
-				fail(http.StatusBadGateway, "não foi possível gerar a conferência de anonimização")
-				return
-			}
-			if stream != nil {
-				stream.WriteResult(preview)
-			} else {
-				responseWriter.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(responseWriter).Encode(preview)
-			}
-			return
-		}
-
-		token := request.FormValue("anonymizationToken")
-		if token == "" {
-			fail(http.StatusUnprocessableEntity, "confirme a anonimização antes de iniciar o Claude Vision")
-			return
-		}
-		var loadErr error
-		claudeFiles, loadErr = loadAnonymizedClaudeFiles(requestContext, client, token, files)
-		if loadErr != nil {
-			fail(http.StatusUnprocessableEntity, loadErr.Error())
-			return
-		}
+	var payload map[string]any
+	var failure *intakeError
+	switch input.phase {
+	case "identity":
+		payload, failure = claudeIdentityPhase(requestContext, input.files)
+	case "anonymize":
+		payload, failure = claudeAnonymizePhase(requestContext, client, input.files)
+	default:
+		payload, failure = handler.analyze(requestContext, request, input, phases)
 	}
-
-	requestContext = withFileCheckpointStorage(
-		requestContext,
-		client,
-		os.Getenv("BUCKET_NAME"),
-		request.URL.Query().Get("force") == "1",
-		processFiles,
-	)
-
-	progress.Report(
-		requestContext,
-		8,
-		"ocr",
-		"Iniciando extração local",
-	)
-
-	phases.Next("extract")
-	var analysis map[string]any
-	var extractionErr error
-	if engine == "claude" {
-		progress.Report(requestContext, 9, "anonymization", "Anonimizando documentos localmente")
-		progress.Report(requestContext, 10, "identity", "Lendo identificação do paciente localmente")
-		identity, identitySource, identityErr := claudePatientIdentity(requestContext, files, localIdentity)
-		if identityErr != nil {
-			fail(http.StatusUnprocessableEntity, identityErr.Error())
-			return
-		}
-		analysis, extractionErr = extractPatientClaude(progress.WithRange(requestContext, 12, 88), claudeFiles, identity, identitySource)
-		if extractionErr == nil {
-			progress.Report(requestContext, 89, "identity", "Lendo datas dos exames localmente")
-			claudeLocalExamDates(requestContext, files, analysis)
-		}
-	} else {
-		analysis, extractionErr = extractPatient(
-			progress.WithRange(requestContext, 8, 88),
-			files,
-		)
-	}
-
-	if extractionErr != nil {
-		fail(
-			http.StatusBadGateway,
-			extractionErr.Error(),
-		)
+	if failure != nil {
+		fail(failure)
 		return
 	}
+	phases.Next("write_result")
+	respond(payload)
+}
 
-	// O preview também precisa saber qual exame/lateralidade cada arquivo
-	// alimentou. Antes isso só era feito na confirmação, fazendo a tela de
-	// debug exibir "sem campos" mesmo quando os valores estavam em analysis.exams.
-	phases.Next("post_extract")
-	exams.ClassifySourceFiles(analysis)
-	progressTracking.From(requestContext).CountFields(analysis)
+// declaredClassification is a file's exam and eye before any OCR: the
+// operator's classification, else its filename's.
+func declaredClassification(declared map[string]classification.Classification, sha256Value, filename string) (string, string) {
+	if chosen, ok := declared[sha256Value]; ok {
+		return chosen.ExamType, chosen.Eye
+	}
+	examType, eye, _ := examtype.FromFilename(filename)
+	return examType, eye
+}
 
-	// O nascimento canônico final (leitura do Pentacam em caso de inversão)
-	// precisa estar em patient.birth_date: a extração incremental pode tê-lo
-	// fixado só com o primeiro documento lido.
-	patientfeature.NormalizeIdentityFields(analysis)
+// readReusable reads "reuseFiles", the SHA-256 the operator lets reuse a
+// stored result (every other file is extracted; absent: all may reuse).
+func readReusable(form map[string][]string) (map[string]bool, *intakeError) {
+	read := func(field string) (map[string]bool, bool) {
+		raw := form[field]
+		if len(raw) == 0 {
+			return nil, true
+		}
+		var sha256Values []string
+		if json.Unmarshal([]byte(raw[0]), &sha256Values) != nil {
+			return nil, false
+		}
+		set := make(map[string]bool, len(sha256Values))
+		for _, sha256Value := range sha256Values {
+			set[sha256Value] = true
+		}
+		return set, true
+	}
+	invalid := &intakeError{status: http.StatusBadRequest, message: "seleção de reaproveitamento inválida"}
+	reuse, ok := read("reuseFiles")
+	if !ok {
+		return nil, invalid
+	}
+	return reuse, nil
+}
 
-	progress.Report(
-		requestContext,
-		90,
-		"identity",
-		"Verificando identidade do paciente",
-	)
-
-	intakeID := fmt.Sprintf(
-		"intake-%s-%s",
-		time.Now().UTC().Format("20060102T150405Z"),
-		randomToken(),
-	)
-	progressTracking.From(requestContext).SetIntakeID(intakeID)
-
-	patientMatch := map[string]any{
-		"status": "unresolved",
+// readAnalyzeRequest reads the uploads and their classification (the
+// operator's, else the canonical filename's: every file must end with an
+// exam and an eye) and the engine options.
+func (handler Handler) readAnalyzeRequest(request *http.Request, files []UploadedFile) (analyzeRequest, *intakeError) {
+	input := analyzeRequest{force: request.URL.Query().Get("force") == "1"}
+	var inputError *intakeError
+	classifications, errorValue := classification.ParseClassifications(request.MultipartForm.Value["classifications"])
+	if errorValue != nil {
+		return input, &intakeError{status: http.StatusBadRequest, message: "classificação de arquivos inválida"}
+	}
+	if input.reusable, inputError = readReusable(request.MultipartForm.Value); inputError != nil {
+		return input, inputError
 	}
 
-	var changePreview any
+	unclassified := []string{}
+	for index := range files {
+		metadata := &files[index].Metadata
+		metadata.ExamType, metadata.Eye = declaredClassification(classifications, metadata.SHA256, metadata.Filename)
+		if metadata.ExamType == "" || metadata.Eye == "" {
+			unclassified = append(unclassified, metadata.Filename)
+		}
+	}
+	if len(unclassified) > 0 {
+		return input, &intakeError{status: http.StatusUnprocessableEntity, message: "classifique exame e lateralidade de todos os arquivos: " + strings.Join(unclassified, ", ")}
+	}
+	input.files = files
 
-	_, identifiable := patientfeature.Identity(analysis)
+	// The optional Claude Vision engine attaches the patient identity locally:
+	// typed by the operator, or else read by the local OCR from the original
+	// EyeSuite (the documents it sees are anonymized).
+	switch input.engine = request.FormValue("engine"); input.engine {
+	case "", "ocr":
+		input.engine = "ocr"
+		if request.URL.Query().Get("phase") != "" { // audited as a short pre-step, not an extraction
+			return input, &intakeError{status: http.StatusBadRequest, message: "fases identity/anonymize exigem o motor claude"}
+		}
+	case "claude":
+		if input.claudeStatus = claudeVisionStatus(handler.Claude); !input.claudeStatus.Available {
+			return input, &intakeError{status: http.StatusServiceUnavailable, message: "Claude Vision indisponível: " + input.claudeStatus.Reason}
+		}
+		input.phase = request.URL.Query().Get("phase")
+		input.localIdentity = LocalIdentity{
+			FullName:  strings.TrimSpace(request.FormValue("patientName")),
+			BirthDate: strings.TrimSpace(request.FormValue("patientBirthDate")),
+		}
+		typed := input.localIdentity.FullName != "" || input.localIdentity.BirthDate != ""
+		if _, err := time.Parse("2006-01-02", input.localIdentity.BirthDate); typed && (err != nil || input.localIdentity.FullName == "") {
+			return input, &intakeError{status: http.StatusUnprocessableEntity, message: "Claude Vision: informe nome e data de nascimento (AAAA-MM-DD) juntos, ou deixe ambos vazios para leitura local do EyeSuite"}
+		}
+	default:
+		return input, &intakeError{status: http.StatusBadRequest, message: "motor de extração desconhecido"}
+	}
 
-	var existingCaseID string
-	var existingAnalysis map[string]any
-	var foundExisting bool
+	if !hasCompleteOpticalBiometry(files) {
+		return input, &intakeError{status: http.StatusUnprocessableEntity, message: "biometria óptica (EyeSuite) obrigatória: envie AO ou os arquivos OD e OS"}
+	}
+	return input, nil
+}
 
+// claudeIdentityPhase pre-fills the operator's identity form from the local
+// OCR of the original EyeSuite only.
+func claudeIdentityPhase(requestContext context.Context, files []UploadedFile) (map[string]any, *intakeError) {
+	identity, _, _, errorValue := claudePatientIdentity(requestContext, files, LocalIdentity{})
+	if errorValue != nil {
+		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
+	}
+	patient, _ := identity["patient"].(map[string]any)
+	return map[string]any{"fullName": patient["full_name"], "birthDate": patient["birth_date"]}, nil
+}
+
+// claudeAnonymizePhase anonymizes the uploads locally and stores them for the
+// operator's review; the token then authorizes the Claude extraction.
+func claudeAnonymizePhase(requestContext context.Context, client *fileStorage.Repository, files []UploadedFile) (map[string]any, *intakeError) {
+	token := caselayout.NewAnonymizationToken()
+	anonymous, errorValue := anonymizeClaudeFiles(requestContext, client, files, token)
+	if errorValue != nil {
+		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
+	}
+	if saveAnonymizationManifest(requestContext, client, token, anonymous) != nil {
+		return nil, &intakeError{status: http.StatusBadGateway, message: "não foi possível guardar a conferência de anonimização"}
+	}
+	preview, errorValue := anonymizationPreview(requestContext, client, token, anonymous)
+	if errorValue != nil {
+		return nil, &intakeError{status: http.StatusBadGateway, message: "não foi possível gerar a conferência de anonimização"}
+	}
+	return preview, nil
+}
+
+// analyze extracts the uploads, matches the patient and stores the draft the
+// operator confirms; it returns the preview.
+func (handler Handler) analyze(requestContext context.Context, request *http.Request, input analyzeRequest, phases *profiling.Phases) (map[string]any, *intakeError) {
+	client := handler.Storage
+	progress.Report(requestContext, 8, "ocr", "Iniciando extração local")
+	phases.Next("extract")
+	analysis, failure := handler.extract(requestContext, request, input)
+	if failure != nil {
+		return nil, failure
+	}
+
+	phases.Next("post_extract")
+	// The preview shows which exam/eye each file fed.
+	exams.ClassifySourceFiles(analysis)
+	progressTracking.From(requestContext).CountFields(analysis)
+	// Incremental extraction may have fixed patient.birth_date from the first
+	// document only: derive it again from every reading.
+	patientfeature.NormalizeIdentityFields(analysis)
 	if warnings := patientfeature.IdentityWarnings(analysis); len(warnings) > 0 {
 		list := make([]any, 0, len(warnings))
 		for _, warning := range warnings {
@@ -457,265 +342,164 @@ func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request
 		analysis["identity_warnings"] = list
 	}
 
+	progress.Report(requestContext, 90, "identity", "Verificando identidade do paciente")
+	intakeID := caselayout.NewIntakeID(time.Now())
+	progressTracking.From(requestContext).SetIntakeID(intakeID)
 	phases.Next("find_case")
-	if identifiable {
-		patientMatch["status"] = "new"
-
-		var findErr error
-
-		existingCaseID,
-			existingAnalysis,
-			foundExisting,
-			findErr = cases.FindExistingPatientCase(
-			requestContext,
-			client,
-			os.Getenv("BUCKET_NAME"),
-			analysis,
-		)
-
-		if findErr != nil {
-			fail(
-				http.StatusBadGateway,
-				"não foi possível verificar pacientes existentes",
-			)
-			return
-		}
-	}
-
-	phases.Next("similar_birthdate")
-	if identifiable && !foundExisting {
-		// Mesmo nascimento, nome diferente: possível erro de OCR ou homônimo.
-		// Sinalizado para revisão; nunca fundido nem "adivinhado".
-		key, _ := patientfeature.Identity(analysis)
-		birth, _ := patientfeature.CanonicalBirthDate(analysis)
-		similar, similarErr := patientfeature.SimilarByBirthDate(handler.Database, key, birth)
-		if similarErr != nil {
-			fail(http.StatusInternalServerError, "não foi possível verificar pacientes existentes")
-			return
-		}
-		for _, other := range similar {
-			warnings, _ := analysis["identity_warnings"].([]any)
-			analysis["identity_warnings"] = append(warnings, map[string]any{
-				"code":   "nome_divergente_paciente_existente",
-				"caseId": other.CaseID,
-				"name":   other.FullName,
-				"detail": "já existe paciente com a mesma data de nascimento e nome diferente; revisar antes de confirmar",
-			})
-		}
-	}
-
-	if foundExisting {
-		patientMatch["status"] = "existing"
-		patientMatch["caseId"] = existingCaseID
-
-		changePreview = patientfeature.BuildChangePreview(
-			existingAnalysis,
-			analysis,
-		)
-
-		if patient, ok := existingAnalysis["patient"].(map[string]any); ok {
-			if name, ok := patient["full_name"].(string); ok {
-				patientMatch["patientName"] = name
-			}
-		}
+	patientMatch, changePreview, failure := handler.matchPatient(requestContext, analysis)
+	if failure != nil {
+		return nil, failure
 	}
 
 	phases.Next("store_drafts")
-	progress.Report(
-		requestContext,
-		93,
-		"storage",
-		"Preparando rascunho",
-	)
-
-	storedFiles := make([]FileMetadata, 0, len(files))
-	keys := make([]string, 0, len(files)+1)
-
-	for index, uploaded := range files {
-		percent := 94
-
-		if len(files) > 0 {
-			percent += index * 4 / len(files)
-		}
-
-		progress.Report(
-			requestContext,
-			percent,
-			"storage",
-			fmt.Sprintf(
-				"Armazenando documento %d/%d",
-				index+1,
-				len(files),
-			),
-		)
-
-		metadata := uploaded.Metadata
-		patientName := ""
-		if patient, ok := analysis["patient"].(map[string]any); ok {
-			patientName, _ = patient["full_name"].(string)
-		}
-		extension := strings.TrimPrefix(filepath.Ext(metadata.Filename), ".")
-		if extension == "" {
-			extension = "bin"
-		}
-		metadata.CanonicalFilename = classification.CanonicalExamFilename(patientName, metadata.ExamType, metadata.Eye, extension, metadata.SHA256)
-		storageName := metadata.CanonicalFilename
-		key := fmt.Sprintf(fileStorage.DraftsPrefix+"%s/%s", intakeID, storageName)
-
-		_, putErr := client.PutObject(
-			requestContext,
-			&s3.PutObjectInput{
-				Bucket: aws.String(os.Getenv("BUCKET_NAME")),
-				Key:    aws.String(key),
-				Body: bytes.NewReader(
-					uploaded.Data,
-				),
-				ContentType: aws.String(
-					uploaded.Metadata.ContentType,
-				),
-			},
-		)
-
-		if putErr != nil {
-			fileStorage.CleanupObjects(requestContext, client, keys)
-
-			fail(
-				http.StatusBadGateway,
-				"não foi possível armazenar o rascunho",
-			)
-			return
-		}
-
-		keys = append(keys, key)
-
-		metadata.Key = key
-
-		storedFiles = append(
-			storedFiles,
-			metadata,
-		)
+	progress.Report(requestContext, 93, "storage", "Preparando rascunho")
+	storedFiles, failure := storeDraft(requestContext, client, intakeID, input.files, analysis)
+	if failure != nil {
+		return nil, failure
 	}
 
-	draft, marshalErr := json.Marshal(
-		storedIntake{
-			CreatedAt: time.Now().UTC(),
-			Files:     storedFiles,
-			Analysis:  analysis,
-		},
-	)
-
-	if marshalErr != nil {
-		fileStorage.CleanupObjects(requestContext, client, keys)
-
-		fail(
-			http.StatusInternalServerError,
-			"não foi possível montar o rascunho",
-		)
-		return
-	}
-
-	draftKey := fmt.Sprintf(
-		fileStorage.DraftsPrefix+"%s/intake.json",
-		intakeID,
-	)
-
-	if _, putErr := client.PutObject(
-		requestContext,
-		&s3.PutObjectInput{
-			Bucket: aws.String(
-				os.Getenv("BUCKET_NAME"),
-			),
-			Key: aws.String(draftKey),
-			Body: bytes.NewReader(
-				draft,
-			),
-			ContentType: aws.String(
-				"application/json",
-			),
-		},
-	); putErr != nil {
-		fileStorage.CleanupObjects(requestContext, client, keys)
-
-		fail(
-			http.StatusBadGateway,
-			"não foi possível armazenar o rascunho",
-		)
-		return
-	}
-
-	progress.Report(
-		requestContext,
-		99,
-		"preview",
-		"Gerando pré-visualização",
-	)
-
+	progress.Report(requestContext, 99, "preview", "Gerando pré-visualização")
 	phases.Next("presign")
-	presigner, presignErr := fileStorage.NewPresigner(requestContext)
-	if presignErr != nil {
-		fail(
-			http.StatusInternalServerError,
-			"storage indisponível",
-		)
-		return
-	}
-
-	previewFiles := intakeMetadata(files)
-
+	previewFiles := intakeMetadata(input.files)
 	for index := range previewFiles {
-		presignedRequest, errorValue := presigner.PresignGetObject(
-			requestContext,
-			&s3.GetObjectInput{
-				Bucket: aws.String(
-					os.Getenv("BUCKET_NAME"),
-				),
-				Key: aws.String(
-					storedFiles[index].Key,
-				),
-			},
-		)
-
-		if errorValue == nil {
-			previewFiles[index].SignedURL = presignedRequest.URL
+		signedURL, errorValue := client.PresignGet(requestContext, storedFiles[index].Key)
+		if errorValue != nil {
+			// The preview still works; the link is re-signed on reconnect.
+			log.Printf("intake: presign of draft %s file %d failed: %v", intakeID, index, errorValue)
 		}
-		// Lets a reconnect re-sign the link after it expires.
+		previewFiles[index].SignedURL = signedURL
 		previewFiles[index].Key = storedFiles[index].Key
 	}
-
-	payload := map[string]any{
+	progress.Report(requestContext, 100, "complete", "Análise concluída")
+	return map[string]any{
 		"intakeId":      intakeID,
 		"files":         previewFiles,
 		"analysis":      analysis,
 		"patientMatch":  patientMatch,
 		"changePreview": changePreview,
 		"message":       "Documentos e análise armazenados. Confira a extração antes de confirmar.",
+	}, nil
+}
+
+// extract runs the request's engine: local OCR (reusing checkpoints) or Claude
+// Vision over the anonymized copies the operator reviewed.
+func (handler Handler) extract(requestContext context.Context, request *http.Request, input analyzeRequest) (map[string]any, *intakeError) {
+	if input.engine != "claude" {
+		analysis, errorValue := extractPatient(progress.WithRange(requestContext, 8, 88), input.files, handler.OpenAI,
+			&checkpointer{storage: handler.Storage, force: input.force, reusable: input.reusable})
+		if errorValue != nil {
+			return nil, &intakeError{status: http.StatusBadGateway, message: errorValue.Error()}
+		}
+		return analysis, nil
+	}
+	token := request.FormValue("anonymizationToken")
+	if token == "" {
+		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: "confirme a anonimização antes de iniciar o Claude Vision"}
+	}
+	claudeFiles, errorValue := loadAnonymizedClaudeFiles(requestContext, handler.Storage, token, input.files)
+	if errorValue != nil {
+		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
+	}
+	progress.Report(requestContext, 9, "anonymization", "Anonimizando documentos localmente")
+	progress.Report(requestContext, 10, "identity", "Lendo identificação do paciente localmente")
+	identity, identitySource, eyesuiteRead, errorValue := claudePatientIdentity(requestContext, input.files, input.localIdentity)
+	if errorValue != nil {
+		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
+	}
+	analysis, errorValue := extractPatientClaude(progress.WithRange(requestContext, 12, 88), handler.Claude, input.claudeStatus, claudeFiles, identity, identitySource)
+	if errorValue != nil {
+		return nil, &intakeError{status: http.StatusBadGateway, message: errorValue.Error()}
+	}
+	progress.Report(requestContext, 89, "identity", "Lendo datas dos exames localmente")
+	claudeLocalExamDates(requestContext, input.files, analysis, eyesuiteRead)
+	return analysis, nil
+}
+
+// matchPatient finds the existing case of the analysis's patient and, when
+// there is none, flags patients with the same birth date and another name
+// (an OCR error or a namesake: flagged for review, never merged or guessed).
+func (handler Handler) matchPatient(requestContext context.Context, analysis map[string]any) (map[string]any, any, *intakeError) {
+	patientMatch := map[string]any{"status": "unresolved"}
+	key, identifiable := patientfeature.Identity(analysis)
+	if !identifiable {
+		return patientMatch, nil, nil
+	}
+	patientMatch["status"] = "new"
+	caseID, existingAnalysis, found, errorValue := cases.FindExistingPatientCase(requestContext, handler.Storage, analysis)
+	if errorValue != nil {
+		return nil, nil, &intakeError{status: http.StatusBadGateway, message: "não foi possível verificar pacientes existentes"}
+	}
+	if found {
+		patientMatch["status"], patientMatch["caseId"] = "existing", caseID
+		if patient, ok := existingAnalysis["patient"].(map[string]any); ok {
+			if name, ok := patient["full_name"].(string); ok {
+				patientMatch["patientName"] = name
+			}
+		}
+		return patientMatch, patientfeature.BuildChangePreview(existingAnalysis, analysis), nil
 	}
 
-	progress.Report(
-		requestContext,
-		100,
-		"complete",
-		"Análise concluída",
-	)
-
-	phases.Next("write_result")
-	if stream != nil {
-		stream.WriteResult(payload)
-		return
+	birth, _ := patientfeature.CanonicalBirthDate(analysis)
+	candidates, errorValue := patientfeature.Candidates(handler.Database, key, birth, "")
+	if errorValue != nil {
+		return nil, nil, &intakeError{status: http.StatusInternalServerError, message: "não foi possível verificar pacientes existentes"}
 	}
+	// Preview existence comes from case storage (above), so every same-birth
+	// patient is a warning here, whatever the SQL exact/similar split says.
+	for _, other := range candidates.SameBirth {
+		warnings, _ := analysis["identity_warnings"].([]any)
+		analysis["identity_warnings"] = append(warnings, map[string]any{
+			"code":   "nome_divergente_paciente_existente",
+			"caseId": other.CaseID,
+			"name":   other.FullName,
+			"detail": "já existe paciente com a mesma data de nascimento e nome diferente; revisar antes de confirmar",
+		})
+	}
+	return patientMatch, nil, nil
+}
 
-	responseWriter.Header().Set(
-		"Content-Type",
-		"application/json",
-	)
-
-	json.NewEncoder(responseWriter).Encode(payload)
+// storeDraft stores the uploads under their canonical names and the draft
+// (files + analysis) under intakeID; on failure nothing it wrote is left.
+func storeDraft(requestContext context.Context, client *fileStorage.Repository, intakeID string, files []UploadedFile, analysis map[string]any) ([]FileMetadata, *intakeError) {
+	patientName := ""
+	if patient, ok := analysis["patient"].(map[string]any); ok {
+		patientName, _ = patient["full_name"].(string)
+	}
+	storedFiles := make([]FileMetadata, 0, len(files))
+	keys := make([]string, 0, len(files)+1)
+	failed := func(status int, message string) ([]FileMetadata, *intakeError) {
+		client.Cleanup(requestContext, keys)
+		return nil, &intakeError{status: status, message: message}
+	}
+	for index, uploaded := range files {
+		progress.Report(requestContext, 94+index*4/len(files), "storage", fmt.Sprintf("Armazenando documento %d/%d", index+1, len(files)))
+		metadata := uploaded.Metadata
+		extension := strings.TrimPrefix(filepath.Ext(metadata.Filename), ".")
+		if extension == "" {
+			extension = "bin"
+		}
+		metadata.CanonicalFilename = classification.CanonicalExamFilename(patientName, metadata.ExamType, metadata.Eye, extension, metadata.SHA256)
+		metadata.Key = caselayout.DraftObjectKey(intakeID, metadata.CanonicalFilename)
+		if client.Put(requestContext, metadata.Key, uploaded.Data, metadata.ContentType) != nil {
+			return failed(http.StatusBadGateway, "não foi possível armazenar o rascunho")
+		}
+		keys = append(keys, metadata.Key)
+		storedFiles = append(storedFiles, metadata)
+	}
+	draft, errorValue := json.Marshal(storedIntake{CreatedAt: time.Now().UTC(), Files: storedFiles, Analysis: analysis})
+	if errorValue != nil {
+		return failed(http.StatusInternalServerError, "não foi possível montar o rascunho")
+	}
+	if client.Put(requestContext, caselayout.DraftKey(intakeID), draft, "application/json") != nil {
+		return failed(http.StatusBadGateway, "não foi possível armazenar o rascunho")
+	}
+	return storedFiles, nil
 }
 
 func hasCompleteOpticalBiometry(files []UploadedFile) bool {
 	hasAO, hasOD, hasOS := false, false, false
 	for _, file := range files {
-		if file.Metadata.ExamType != "iol_calculation" && file.Metadata.ExamType != "EYESUITE" {
+		if file.Metadata.ExamType != examtype.IOLCalculation {
 			continue
 		}
 		switch file.Metadata.Eye {
@@ -730,30 +514,20 @@ func hasCompleteOpticalBiometry(files []UploadedFile) bool {
 	return hasAO || (hasOD && hasOS)
 }
 
-func anonymizationPreview(ctx context.Context, token string, files []UploadedFile) (map[string]any, error) {
-	presigner, err := fileStorage.NewPresigner(ctx)
-	if err != nil {
-		return nil, err
-	}
+func anonymizationPreview(ctx context.Context, client *fileStorage.Repository, token string, files []UploadedFile) (map[string]any, error) {
 	previewFiles := make([]FileMetadata, len(files))
 	for index, file := range files {
 		metadata := file.Metadata
-		metadata.ContentType = "application/pdf"
-		metadata.Size = int64(len(file.Data))
-		request, signErr := presigner.PresignGetObject(ctx, &s3.GetObjectInput{
-			Bucket: aws.String(storageBucket()),
-			Key:    aws.String(file.Metadata.Key),
-		})
+		signedURL, signErr := client.PresignGet(ctx, file.Metadata.Key)
 		if signErr != nil {
 			return nil, signErr
 		}
-		metadata.SignedURL = request.URL
+		metadata.SignedURL = signedURL
 		previewFiles[index] = metadata
 	}
 	return map[string]any{
-		"token":   token,
-		"files":   previewFiles,
-		"message": "Documentos anonimizados armazenados. Confira as áreas cobertas antes de iniciar o Claude Vision.",
+		"token": token,
+		"files": previewFiles,
 	}, nil
 }
 
@@ -771,69 +545,52 @@ func (handler Handler) ConfirmIntake(responseWriter http.ResponseWriter, request
 		IntakeID         string            `json:"intakeId"`
 		IdentityDecision *identityDecision `json:"identityDecision"`
 	}
-	if json.NewDecoder(request.Body).Decode(&confirmRequest) != nil || !ValidID(confirmRequest.IntakeID) {
+	if json.NewDecoder(request.Body).Decode(&confirmRequest) != nil || !caselayout.ValidIntakeID(confirmRequest.IntakeID) {
 		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "rascunho inválido")
 		return
 	}
 	progressTracking.From(request.Context()).SetIntakeID(confirmRequest.IntakeID)
 
-	phases.Next("storage_client")
-	client, storageErr := fileStorage.New(request.Context())
-	if storageErr != nil {
-		httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "storage indisponível")
-		return
-	}
-
-	bucket := os.Getenv("BUCKET_NAME")
+	client := handler.Storage
 
 	phases.Next("load_receipt_and_draft")
-	// Retry da mesma confirmação deve devolver exatamente o case já resolvido,
-	// inclusive quando aquele intake foi incorporado em um paciente preexistente.
-	if receipt, ok := cases.LoadConfirmationReceipt(request.Context(), client, bucket, confirmRequest.IntakeID); ok {
+	// A retried confirmation returns the case it already resolved, also when
+	// the intake was merged into an existing patient.
+	receipt, confirmed, receiptErr := cases.LoadConfirmationReceipt(request.Context(), client, confirmRequest.IntakeID)
+	if receiptErr != nil {
+		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível consultar a confirmação")
+		return
+	}
+	if confirmed {
 		writeConfirmation(request.Context(), responseWriter, receipt.CaseID, receipt.AnalysisKey, receipt.Action)
 		return
 	}
 
-	defaultCaseID := "case-" + strings.TrimPrefix(confirmRequest.IntakeID, "intake-")
-	defaultAnalysisKey := fmt.Sprintf(fileStorage.CasesPrefix+"%s/paciente_compilado.json", defaultCaseID)
-	draftKey := fmt.Sprintf(fileStorage.DraftsPrefix+"%s/intake.json", confirmRequest.IntakeID)
+	defaultCaseID := caselayout.CaseIDForIntake(confirmRequest.IntakeID)
+	defaultAnalysisKey := caselayout.MarkerKey(defaultCaseID)
+	draftKey := caselayout.DraftKey(confirmRequest.IntakeID)
 
-	object, getErr := client.GetObject(request.Context(), &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(draftKey),
-	})
-	if getErr != nil {
-		// Compatibilidade com confirmações criadas antes do receipt.
-		if _, headErr := client.HeadObject(request.Context(), &s3.HeadObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(defaultAnalysisKey),
-		}); headErr == nil {
+	draft, loadErr := loadDraft(request.Context(), client, confirmRequest.IntakeID)
+	if fileStorage.IsNotFound(loadErr) {
+		// Confirmations made before receipts existed.
+		if _, headErr := client.Head(request.Context(), defaultAnalysisKey); headErr == nil {
 			writeConfirmation(request.Context(), responseWriter, defaultCaseID, defaultAnalysisKey, "created")
 			return
 		}
-
 		httpresponse.WriteError(responseWriter, http.StatusNotFound, "rascunho não encontrado")
 		return
 	}
-
-	var draft storedIntake
-	decodeErr := json.NewDecoder(
-		io.LimitReader(object.Body, fileStorage.MaxAnalysisSize+(1<<20)),
-	).Decode(&draft)
-	object.Body.Close()
-
-	if decodeErr != nil ||
-		time.Since(draft.CreatedAt) > 24*time.Hour ||
+	if loadErr != nil && !fileStorage.IsCorrupt(loadErr) {
+		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível ler o rascunho")
+		return
+	}
+	if loadErr != nil ||
+		time.Since(draft.CreatedAt) > caselayout.DraftTTL ||
 		validateStoredAnalysis(draft.Analysis, draft.Files) != nil {
 		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "rascunho inválido ou expirado")
 		return
 	}
-
-	// C2: identidade validada ANTES de qualquer escrita no Garage.
-	if _, _, _, identityErr := patientfeature.IdentityFromAnalysis(draft.Analysis); identityErr != nil {
-		httpresponse.WriteError(responseWriter, http.StatusUnprocessableEntity, "não foi possível salvar o paciente: nome ou data de nascimento estão incompletos ou conflitantes")
-		return
-	}
+	// The identity is checked by commitIntake before any write (C2).
 	for _, file := range draft.Files {
 		if file.ExamType == "" || file.Eye == "" {
 			httpresponse.WriteError(responseWriter, http.StatusUnprocessableEntity, "arquivo sem exame e lateralidade classificados")
@@ -842,14 +599,12 @@ func (handler Handler) ConfirmIntake(responseWriter http.ResponseWriter, request
 	}
 
 	phases.Next("commit")
-	receipt, commitErr := handler.commitIntake(request.Context(), client, bucket, draft, defaultCaseID, confirmRequest.IdentityDecision)
+	receipt, commitErr := handler.commitIntake(request.Context(), draft, defaultCaseID, confirmRequest.IdentityDecision)
 	if commitErr != nil {
 		var httpErr *intakeError
 		switch {
 		case errors.As(commitErr, &httpErr) && httpErr.body != nil:
-			responseWriter.Header().Set("Content-Type", "application/json")
-			responseWriter.WriteHeader(httpErr.status)
-			json.NewEncoder(responseWriter).Encode(httpErr.body)
+			httpresponse.WriteJSON(responseWriter, httpErr.status, httpErr.body)
 		case errors.As(commitErr, &httpErr):
 			httpresponse.WriteError(responseWriter, httpErr.status, httpErr.message)
 		case errors.Is(commitErr, patientfeature.ErrIdentity):
@@ -863,16 +618,9 @@ func (handler Handler) ConfirmIntake(responseWriter http.ResponseWriter, request
 	caseID, analysisKey, action := receipt.CaseID, receipt.AnalysisKey, receipt.Action
 
 	phases.Next("store_receipt")
-	// O receipt precisa existir antes de consumirmos o draft.
-	// Se sua gravação falhar, o case já pode ter sido atualizado, mas o draft
-	// permanece disponível para um retry idempotente da mesma confirmação.
-	if receiptErr := cases.StoreConfirmationReceipt(
-		request.Context(),
-		client,
-		bucket,
-		confirmRequest.IntakeID,
-		receipt,
-	); receiptErr != nil {
+	// The receipt is stored before the draft is consumed: if it fails, the
+	// case may already be updated but the draft stays for an idempotent retry.
+	if receiptErr := cases.StoreConfirmationReceipt(request.Context(), client, confirmRequest.IntakeID, receipt); receiptErr != nil {
 		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível finalizar a confirmação")
 		return
 	}
@@ -882,7 +630,7 @@ func (handler Handler) ConfirmIntake(responseWriter http.ResponseWriter, request
 	for _, file := range draft.Files {
 		draftKeys = append(draftKeys, file.Key)
 	}
-	fileStorage.CleanupObjects(request.Context(), client, append(draftKeys, draftKey))
+	client.Cleanup(request.Context(), append(draftKeys, draftKey))
 
 	phases.Next("write_response")
 	writeConfirmation(request.Context(), responseWriter, caseID, analysisKey, action)
@@ -890,56 +638,29 @@ func (handler Handler) ConfirmIntake(responseWriter http.ResponseWriter, request
 
 func (failure *intakeError) Error() string { return failure.message }
 
-// commitIntake is the commit protocol (C3). Garage objects live at keys that
-// are deterministic per intake; the case marker (paciente_compilado.json) is
-// written next; everything in SQL (patient + exam rows) commits in ONE
-// transaction. The patient row lock (SELECT ... FOR UPDATE) is the mutex for
-// the read-merge-write of the compiled JSON, so concurrent confirms of the same
-// patient serialize instead of creating two cases or losing an update. A
-// failure after Garage writes rolls SQL back; the objects are then garbage that
-// a retry of the same intake overwrites (cmd/reconcile lists the rest).
-// ponytail: the row lock is held across Garage I/O (fine at clinic scale);
-// switch to If-Match writes if contention ever shows.
-func (handler Handler) commitIntake(
-	executionContext context.Context,
-	client fileStorage.Repository,
-	bucket string,
-	draft storedIntake,
-	defaultCaseID string,
-	decision *identityDecision,
-) (cases.ConfirmationReceipt, error) {
+// commitIntake resolves the identity of the draft (asking for a decision when
+// it only resembles an existing patient) and commits it with cases.Confirm.
+func (handler Handler) commitIntake(executionContext context.Context, draft storedIntake, defaultCaseID string, decision *identityDecision) (cases.ConfirmationReceipt, error) {
 	identityKey, fullName, birthDate, errorValue := patientfeature.IdentityFromAnalysis(draft.Analysis)
 	if errorValue != nil {
 		return cases.ConfirmationReceipt{}, errorValue
-	}
-	if handler.Database == nil {
-		return cases.ConfirmationReceipt{}, errors.New("database is not initialized")
 	}
 	patientfeature.NormalizeIdentityFields(draft.Analysis)
 
 	// C2: same birth date + similar-but-different name and no exact match is a
 	// possible OCR typo: ask for a decision, write nothing (no Garage, no SQL).
 	precheck := profiling.Start(executionContext, "confirm.commit.precheck")
-	var exact int64
-	if errorValue := handler.Database.Model(&database.Patient{}).Where("identity_key = ?", identityKey).Count(&exact).Error; errorValue != nil {
+	lookup, errorValue := patientfeature.Candidates(handler.Database, identityKey, birthDate, fullName)
+	if errorValue != nil {
 		return cases.ConfirmationReceipt{}, errorValue
 	}
-	if exact == 0 {
-		similar, errorValue := patientfeature.SimilarByBirthDate(handler.Database, identityKey, birthDate)
-		if errorValue != nil {
-			return cases.ConfirmationReceipt{}, errorValue
-		}
-		candidates := make([]database.Patient, 0)
-		for _, other := range similar {
-			if patientfeature.NamesSimilar(other.FullName, fullName) {
-				candidates = append(candidates, other)
-			}
-		}
+	if !lookup.Exact {
+		candidates := lookup.SimilarName
 		if len(candidates) > 0 {
 			switch {
 			case decision != nil && decision.Action == "new":
 			case decision != nil && decision.Action == "existing":
-				var chosen *database.Patient
+				var chosen *patientfeature.Patient
 				for index := range candidates {
 					if candidates[index].CaseID == decision.CaseID {
 						chosen = &candidates[index]
@@ -971,281 +692,90 @@ func (handler Handler) commitIntake(
 	}
 
 	precheck.End(nil)
-	var receipt cases.ConfirmationReceipt
-	// sql.transaction is BEGIN..COMMIT, i.e. how long the patient row lock is
-	// held; the Garage calls inside it show up as their own garage.* spans.
-	transactionSpan := profiling.Start(executionContext, "sql.transaction")
-	transactionPhases := profiling.StartPhases(executionContext, "confirm.tx")
-	defer transactionPhases.End()
-	errorValue = handler.Database.Transaction(func(transaction *gorm.DB) error {
-		transactionPhases.Next("lock")
-		patient, errorValue := patientfeature.Lock(transaction, identityKey, fullName, birthDate)
-		if errorValue != nil {
-			return errorValue
-		}
-
-		transactionPhases.Next("load_case")
-		caseID := defaultCaseID
-		action := "created"
-		var existingAnalysis map[string]any
-		if patient.CaseID != "" {
-			stored, loadErr := cases.LoadStoredCaseAnalysis(executionContext, client, bucket, patient.CaseID)
-			switch {
-			case loadErr == nil:
-				caseID, existingAnalysis, action = patient.CaseID, stored, "updated"
-			case !fileStorage.IsNotFound(loadErr):
-				return &intakeError{status: http.StatusBadGateway, message: "não foi possível verificar pacientes existentes"}
-			}
-		}
-		if existingAnalysis == nil {
-			// Fallback legado: case sem linha/case_id em SQL.
-			legacyID, legacy, found, findErr := cases.FindExistingPatientCase(executionContext, client, bucket, draft.Analysis)
-			if findErr != nil {
-				return &intakeError{status: http.StatusBadGateway, message: "não foi possível verificar pacientes existentes"}
-			}
-			if found {
-				caseID, existingAnalysis, action = legacyID, legacy, "updated"
-			}
-		}
-		transactionPhases.Next("copy_objects")
-		analysisKey := fmt.Sprintf(fileStorage.CasesPrefix+"%s/paciente_compilado.json", caseID)
-
-		result := make([]FileMetadata, 0, len(draft.Files))
-		copiedKeys := make([]string, 0, len(draft.Files))
-		for _, file := range draft.Files {
-			key := fmt.Sprintf(fileStorage.CasesPrefix+"%s/%s", caseID, filepath.Base(file.Key))
-			_, copyErr := client.CopyObject(executionContext, &s3.CopyObjectInput{
-				Bucket:            aws.String(bucket),
-				Key:               aws.String(key),
-				CopySource:        aws.String(url.PathEscape(bucket + "/" + file.Key)),
-				ContentType:       aws.String(file.ContentType),
-				MetadataDirective: "REPLACE",
-			})
-			if copyErr != nil {
-				fileStorage.CleanupObjects(executionContext, client, copiedKeys)
-				return &intakeError{status: http.StatusBadGateway, message: "não foi possível confirmar os arquivos"}
-			}
-			copiedKeys = append(copiedKeys, key)
-			file.Key = key
-			result = append(result, file)
-		}
-
-		transactionPhases.Next("merge_and_put_compiled")
-		setStoredPaths(draft.Analysis, result)
-		finalAnalysis := draft.Analysis
-		if existingAnalysis != nil {
-			finalAnalysis = patientfeature.Merge(existingAnalysis, draft.Analysis)
-		}
-		exams.ClassifySourceFiles(finalAnalysis)
-
-		compiled, marshalErr := json.MarshalIndent(finalAnalysis, "", "  ")
-		if marshalErr != nil {
-			fileStorage.CleanupObjects(executionContext, client, copiedKeys)
-			return &intakeError{status: http.StatusInternalServerError, message: "não foi possível montar o JSON compilado"}
-		}
-		if _, putErr := client.PutObject(executionContext, &s3.PutObjectInput{
-			Bucket:      aws.String(bucket),
-			Key:         aws.String(analysisKey),
-			Body:        bytes.NewReader(compiled),
-			ContentType: aws.String("application/json"),
-		}); putErr != nil {
-			fileStorage.CleanupObjects(executionContext, client, copiedKeys)
-			return &intakeError{status: http.StatusBadGateway, message: "não foi possível armazenar o JSON compilado"}
-		}
-
-		transactionPhases.Next("cleanup_orphans")
-		// Se exatamente o mesmo arquivo for reenviado, source_files é deduplicado
-		// por SHA-256. Nesse caso não deixamos a cópia redundante órfã no bucket.
-		referenced := patientfeature.ReferencedSourcePaths(finalAnalysis)
-		orphanedCopies := make([]string, 0)
-		rows := make([]database.Exam, 0, len(result))
-		for _, file := range result {
-			if !referenced[file.Key] {
-				orphanedCopies = append(orphanedCopies, file.Key)
-				continue
-			}
-			filename := file.OriginalFilename
-			if filename == "" {
-				filename = file.Filename
-			}
-			for _, eye := range exams.Eyes(file.Eye) {
-				rows = append(rows, database.Exam{
-					CaseID:      caseID,
-					PatientID:   &patient.ID,
-					PatientName: fullName,
-					Filename:    filename,
-					ExamType:    exams.TypeKey(file.ExamType),
-					Eye:         eye,
-					ContentType: file.ContentType,
-					Bucket:      bucket,
-					ObjectKey:   file.Key,
-					Size:        file.Size,
-					Referenced:  true,
-				})
-			}
-		}
-		fileStorage.CleanupObjects(executionContext, client, orphanedCopies)
-
-		transactionPhases.Next("sql_writes")
-		if handler.afterGarageWrites != nil {
-			if errorValue := handler.afterGarageWrites(); errorValue != nil {
-				return errorValue
-			}
-		}
-		if errorValue := patientfeature.Save(transaction, patient, fullName, birthDate, caseID); errorValue != nil {
-			return fmt.Errorf("update patient: %w", errorValue)
-		}
-		if errorValue := exams.UpsertRows(transaction, rows); errorValue != nil {
-			return fmt.Errorf("upsert exams: %w", errorValue)
-		}
-		// Documentos substituídos no merge (mesmo exame+olho) saem do SQL
-		// junto com o manifesto; arquivos manuais não referenciados ficam.
-		stale := transaction.Where("case_id = ? AND referenced = ?", caseID, true)
-		if len(referenced) > 0 {
-			keys := make([]string, 0, len(referenced))
-			for key := range referenced {
-				keys = append(keys, key)
-			}
-			stale = stale.Where("object_key NOT IN ?", keys)
-		}
-		if errorValue := stale.Delete(&database.Exam{}).Error; errorValue != nil {
-			return fmt.Errorf("prune exams: %w", errorValue)
-		}
-
-		receipt = cases.ConfirmationReceipt{CaseID: caseID, AnalysisKey: analysisKey, Action: action}
-		transactionPhases.Next("commit")
-		return nil
+	files := make([]cases.DraftFile, len(draft.Files))
+	for index, file := range draft.Files {
+		files[index] = cases.DraftFile{Key: file.Key, Filename: file.Filename, SHA256: file.SHA256, ContentType: file.ContentType, Size: file.Size, ExamType: file.ExamType, Eye: file.Eye}
+	}
+	receipt, errorValue := cases.Confirm(executionContext, handler.Database, handler.Storage, cases.Draft{
+		IdentityKey: identityKey, FullName: fullName, BirthDate: birthDate,
+		DefaultCaseID: defaultCaseID, Analysis: draft.Analysis, Files: files,
 	})
-	transactionPhases.End()
-	transactionSpan.End(errorValue)
+	var confirmError *cases.ConfirmError
+	if errors.As(errorValue, &confirmError) {
+		return receipt, &intakeError{status: confirmError.Status, message: confirmError.Message}
+	}
 	return receipt, errorValue
 }
 
-func DeleteIntakeHandler(responseWriter http.ResponseWriter, request *http.Request) {
+func (handler Handler) DeleteIntake(responseWriter http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodDelete {
 		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	intakeID := strings.Trim(strings.TrimPrefix(request.URL.Path, "/api/intakes/"), "/")
-	if !ValidID(intakeID) {
+	if !caselayout.ValidIntakeID(intakeID) {
 		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "rascunho inválido")
 		return
 	}
-	client, errorValue := fileStorage.New(request.Context())
-	if errorValue != nil {
-		httpresponse.WriteError(responseWriter, http.StatusInternalServerError, "storage indisponível")
-		return
-	}
-	bucket := os.Getenv("BUCKET_NAME")
-	draftKey := fmt.Sprintf(fileStorage.DraftsPrefix+"%s/intake.json", intakeID)
-	object, errorValue := client.GetObject(request.Context(), &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(draftKey)})
-	if errorValue != nil {
+	client := handler.Storage
+	draft, errorValue := loadDraft(request.Context(), client, intakeID)
+	if fileStorage.IsNotFound(errorValue) {
 		responseWriter.WriteHeader(http.StatusNoContent)
 		return
 	}
-	var draft storedIntake
-	decodeErr := json.NewDecoder(io.LimitReader(object.Body, fileStorage.MaxAnalysisSize+(1<<20))).Decode(&draft)
-	object.Body.Close()
-	if decodeErr != nil {
+	if errorValue != nil {
 		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível ler o rascunho")
 		return
 	}
-	keys := []string{draftKey}
-	prefix := fmt.Sprintf(fileStorage.DraftsPrefix+"%s/", intakeID)
+	keys := []string{caselayout.DraftKey(intakeID)}
+	prefix := caselayout.DraftPrefix(intakeID)
 	for _, file := range draft.Files {
 		if strings.HasPrefix(file.Key, prefix) {
 			keys = append(keys, file.Key)
 		}
 	}
-	fileStorage.CleanupObjects(request.Context(), client, keys)
+	client.Cleanup(request.Context(), keys)
 	responseWriter.WriteHeader(http.StatusNoContent)
+}
+
+// loadDraft reads the stored draft of intakeID (fileStorage errors as they are).
+func loadDraft(ctx context.Context, store *fileStorage.Repository, intakeID string) (storedIntake, error) {
+	var draft storedIntake
+	err := store.ReadJSON(ctx, caselayout.DraftKey(intakeID), caselayout.MaxAnalysisSize+(1<<20), &draft)
+	return draft, err
 }
 
 func writeConfirmation(executionContext context.Context, responseWriter http.ResponseWriter, caseID, analysisKey, action string) {
 	progressTracking.From(executionContext).SetCase(caseID, action)
-	responseWriter.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(responseWriter).Encode(map[string]any{
+	httpresponse.WriteJSON(responseWriter, http.StatusOK, map[string]any{
 		"caseId":      caseID,
 		"analysisKey": analysisKey,
 		"action":      action,
 	})
 }
 
-// ReadUploads reads the multipart "files" field, answering the error itself
-// when it fails. On success the caller defers request.MultipartForm.RemoveAll().
-func ReadUploads(responseWriter http.ResponseWriter, request *http.Request) ([]UploadedFile, bool) {
-	defer profiling.Start(request.Context(), "upload.read").End(nil)
-	headers, requestError := intakeHeaders(responseWriter, request)
-	if requestError != nil {
-		httpresponse.WriteError(responseWriter, requestError.status, requestError.message)
-		return nil, false
-	}
-	files, readErr := readIntakeFiles(headers)
-	if readErr != nil {
-		request.MultipartForm.RemoveAll()
-		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "não foi possível ler um dos arquivos")
-		return nil, false
-	}
-	return files, true
-}
+// draftCleanupInterval spaces the expired-draft sweeps: listing every draft
+// on each analyze cost one bucket listing per request.
+const draftCleanupInterval = time.Hour
 
-// startAuditFile opens the intake_runs per-file entry of file.
-func startAuditFile(executionContext context.Context, file UploadedFile) {
-	progressTracking.From(executionContext).StartFile(progressTracking.File{
-		Filename:    file.Metadata.Filename,
-		SHA256:      file.Metadata.SHA256,
-		ContentType: file.Metadata.ContentType,
-		Size:        file.Metadata.Size,
-		ExamType:    file.Metadata.ExamType,
-		Eye:         file.Metadata.Eye,
-	})
-}
+var lastDraftCleanup atomic.Int64
 
-func intakeHeaders(responseWriter http.ResponseWriter, request *http.Request) ([]*multipart.FileHeader, *intakeError) {
-	request.Body = http.MaxBytesReader(responseWriter, request.Body, maxIntakeSize+fileStorage.MaxAnalysisSize+(1<<20))
-	if errorValue := request.ParseMultipartForm(maxFileSize); errorValue != nil {
-		return nil, &intakeError{status: http.StatusBadRequest, message: "arquivos excedem o limite ou são inválidos"}
-	}
-	headers := request.MultipartForm.File["files"]
-	if len(headers) == 0 {
-		return nil, &intakeError{status: http.StatusBadRequest, message: "envie ao menos um arquivo no campo files"}
-	}
-	var totalSize int64
-	for _, header := range headers {
-		contentType := header.Header.Get("Content-Type")
-		if !exams.AllowedUploadTypes[contentType] {
-			return nil, &intakeError{status: http.StatusBadRequest, message: "tipo de arquivo não permitido: " + header.Filename}
-		}
-		if header.Size > maxFileSize {
-			return nil, &intakeError{status: http.StatusRequestEntityTooLarge, message: "arquivo excede o limite de 20 MB: " + header.Filename}
-		}
-		totalSize += header.Size
-	}
-	if totalSize > maxIntakeSize {
-		return nil, &intakeError{status: http.StatusRequestEntityTooLarge, message: "o conjunto de arquivos excede o limite de 50 MB"}
-	}
-	return headers, nil
-}
-
-func cleanupExpiredDrafts(executionContext context.Context, client fileStorage.Repository) {
-	// ponytail: one-page cleanup; use a bucket lifecycle rule if drafts can exceed 1000 objects.
-	listed, errorValue := client.ListObjectsV2(executionContext, &s3.ListObjectsV2Input{Bucket: aws.String(os.Getenv("BUCKET_NAME")), Prefix: aws.String(fileStorage.DraftsPrefix)})
-	if errorValue != nil {
+// cleanupExpiredDrafts deletes drafts older than caselayout.DraftTTL, at most
+// once per draftCleanupInterval per process.
+func cleanupExpiredDrafts(executionContext context.Context, client *fileStorage.Repository) {
+	last, now := lastDraftCleanup.Load(), time.Now().UnixNano()
+	if now-last < int64(draftCleanupInterval) || !lastDraftCleanup.CompareAndSwap(last, now) {
 		return
 	}
 	keys := make([]string, 0)
-	for _, object := range listed.Contents {
-		if object.LastModified != nil && time.Since(*object.LastModified) > 24*time.Hour {
+	for object, errorValue := range client.ListAll(executionContext, caselayout.DraftsPrefix) {
+		if errorValue != nil {
+			log.Printf("intake: expired-draft cleanup skipped: %v", errorValue)
+			return
+		}
+		if object.LastModified != nil && time.Since(*object.LastModified) > caselayout.DraftTTL {
 			keys = append(keys, aws.ToString(object.Key))
 		}
 	}
-	fileStorage.CleanupObjects(executionContext, client, keys)
-}
-
-func randomToken() string {
-	var token [4]byte
-	if _, randomError := rand.Read(token[:]); randomError != nil {
-		return "file"
-	}
-	return hex.EncodeToString(token[:])
+	client.Cleanup(executionContext, keys)
 }

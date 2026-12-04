@@ -6,10 +6,12 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react'
-import { API_URL, API_WRITE_TOKEN } from '../../shared/api'
+import { API_URL, request, writeAuthHeaders } from '../../shared/api'
 import type { SavedCase } from '../../shared/cases'
-import { examLabels, eyeLabel } from '../../shared/contracts/patient-analysis'
+import { examLabel, eyeLabel } from '../../shared/contracts/examCatalog'
 import { fileIcon } from '../../shared/fileIcon'
+import { formatFileSize } from '../../shared/format'
+import { UPLOAD_ACCEPT, UPLOAD_CONTENT_TYPES } from '../../shared/upload'
 import { Eyebrow } from '../../shared/ui'
 
 interface SavedExam {
@@ -30,19 +32,7 @@ function directUploadContentType(file: File) {
   if (file.type) return file.type
 
   const extension = file.name.split('.').pop()?.toLowerCase()
-
-  const mapping: Record<string, string> = {
-    pdf: 'application/pdf',
-    doc: 'application/msword',
-    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    xls: 'application/vnd.ms-excel',
-    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-  }
-
-  return mapping[extension ?? ''] ?? 'application/octet-stream'
+  return UPLOAD_CONTENT_TYPES[extension ?? ''] ?? 'application/octet-stream'
 }
 
 export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
@@ -62,16 +52,9 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
     setStorageError('')
 
     try {
-      const response = await fetch(`${API_URL}/api/exams`)
-      const result = await response.json()
-
-      if (!response.ok || !Array.isArray(result.exams)) {
-        throw new Error(
-          result.error ?? 'Não foi possível listar os exames.',
-        )
-      }
-
-      setExams(result.exams as SavedExam[])
+      const result = await request<{ exams?: SavedExam[] }>('/api/exams', undefined, 'Não foi possível listar os exames.')
+      if (!Array.isArray(result.exams)) throw new Error('Não foi possível listar os exames.')
+      setExams(result.exams)
     } catch (examListError) {
       setStorageError(
         examListError instanceof Error
@@ -96,38 +79,19 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
     setUploadMessage('Preparando upload…')
 
     try {
-      const response = await fetch(
-        `${API_URL}/api/exams/upload-url`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${API_WRITE_TOKEN}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            caseId: uploadCaseId,
-            filename: file.name,
-            contentType,
-            size: file.size,
-          }),
-        },
-      )
-
-      const result = await response.json()
-
-      if (!response.ok || !result.uploadUrl) {
-        throw new Error(
-          result.error ?? 'Não foi possível preparar o upload.',
-        )
-      }
+      const result = await request<{ uploadUrl?: string; path?: string; headers?: Record<string, string> }>('/api/exams/upload-url', {
+        method: 'POST',
+        headers: { ...writeAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ caseId: uploadCaseId, filename: file.name, contentType, size: file.size }),
+      }, 'Não foi possível preparar o upload.')
+      if (!result.uploadUrl) throw new Error('Não foi possível preparar o upload.')
 
       setUploadMessage('Enviando diretamente para o Tigris…')
 
       const upload = await fetch(result.uploadUrl, {
         method: 'PUT',
-        headers: {
-          'Content-Type': contentType,
-        },
+        // The presigned URL is signed for exactly these headers.
+        headers: result.headers ?? {},
         body: file,
       })
 
@@ -137,31 +101,11 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
         )
       }
 
-      const confirmation = await fetch(
-        `${API_URL}/api/exams/confirm`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${API_WRITE_TOKEN}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            caseId: uploadCaseId,
-            path: result.path,
-            filename: file.name,
-            contentType,
-            size: file.size,
-          }),
-        },
-      )
-
-      if (!confirmation.ok) {
-        const confirmationResult = await confirmation.json().catch(() => ({}))
-        throw new Error(
-          confirmationResult.error ??
-            'O arquivo foi enviado, mas seus metadados não foram salvos.',
-        )
-      }
+      await request('/api/exams/confirm', {
+        method: 'POST',
+        headers: { ...writeAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ caseId: uploadCaseId, path: result.path, filename: file.name, contentType, size: file.size }),
+      }, 'O arquivo foi enviado, mas seus metadados não foram salvos.')
 
       setUploadMessage('Arquivo salvo no Tigris.')
 
@@ -188,38 +132,11 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
     setStorageError('')
 
     try {
-      const response = await fetch(`${API_URL}/api/exams`, {
+      await request('/api/exams', {
         method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${API_WRITE_TOKEN}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          caseId: item.caseId,
-          path: item.path,
-        }),
-      })
-
-      const responseBody = await response.text()
-
-      let responseData: { error?: string } = {}
-
-      if (responseBody.trim()) {
-        try {
-          responseData = JSON.parse(responseBody)
-        } catch {
-          throw new Error(
-            `DELETE /api/exams retornou HTTP ${response.status} com resposta não-JSON: ${responseBody.slice(0, 300)}`,
-          )
-        }
-      }
-
-      if (!response.ok) {
-        throw new Error(
-          responseData.error ??
-            `DELETE /api/exams falhou com HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`,
-        )
-      }
+        headers: { ...writeAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ caseId: item.caseId, path: item.path }),
+      }, 'DELETE /api/exams falhou')
 
       setExams((current) =>
         current.filter((exam) => exam.path !== item.path),
@@ -241,8 +158,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
   const filteredExams = exams.filter((item) => {
     if (!normalizedSearch) return true
 
-    const translatedExam =
-      item.exam ? examLabels[item.exam] : undefined
+    const translatedExam = item.exam ? examLabel(item.exam) : undefined
 
     const searchable = [
       item.patientName,
@@ -326,7 +242,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
             : 'Adicionar exame'}
 
           <input
-            accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png"
+            accept={UPLOAD_ACCEPT}
             className="sr-only"
             disabled={!uploadCaseId || uploadBusy}
             onChange={(event) => {
@@ -400,11 +316,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
 
             <tbody>
               {filteredExams.map((item) => {
-                const examLabel =
-                  item.exam
-                    ? examLabels[item.exam] ??
-                      item.exam.replaceAll('_', ' ')
-                    : 'Não processado'
+                const examText = item.exam ? examLabel(item.exam) : 'Não processado'
 
                 const eye = item.eye ? eyeLabel(item.eye) : '—'
 
@@ -434,7 +346,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
                             : 'font-semibold text-warning'
                         }
                       >
-                        {examLabel}
+                        {examText}
                       </span>
                     </td>
 
@@ -460,7 +372,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
 
                           {item.size > 0 && (
                             <span className="text-[10px] text-text-muted">
-                              {(item.size / 1024 / 1024).toFixed(2)} MB
+                              {formatFileSize(item.size)}
                             </span>
                           )}
                         </div>

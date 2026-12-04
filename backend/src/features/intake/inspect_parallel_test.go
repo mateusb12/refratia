@@ -18,15 +18,15 @@ import (
 	"time"
 
 	"refratia/backend/src/features/intake/progressTracking"
-	"refratia/backend/src/shared/database"
+	"refratia/backend/src/shared/testcorpus"
 )
 
-type upload struct {
+type testUpload struct {
 	name, contentType string
 	data              []byte
 }
 
-func inspectRequest(executionContext context.Context, files []upload) *http.Request {
+func inspectRequest(executionContext context.Context, files []testUpload) *http.Request {
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
 	for _, file := range files {
@@ -44,14 +44,11 @@ func inspectRequest(executionContext context.Context, files []upload) *http.Requ
 
 // francisco's folder: 5 photos (specular detection with retries, ~7 s each
 // serially) and 3 PDFs. Names are replaced by their position.
-func corpusUploads(t *testing.T) []upload {
+func corpusUploads(t *testing.T) []testUpload {
 	t.Helper()
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	paths, _ := filepath.Glob("../../../../frontend/data/francisco/*")
+	paths := testcorpus.Glob(t, "francisco/*")
 	sort.Strings(paths)
-	var files []upload
+	var files []testUpload
 	for index, path := range paths {
 		contentType := map[string]string{".pdf": "application/pdf", ".jpeg": "image/jpeg", ".jpg": "image/jpeg"}[strings.ToLower(filepath.Ext(path))]
 		if contentType == "" {
@@ -61,10 +58,10 @@ func corpusUploads(t *testing.T) []upload {
 		if readError != nil {
 			t.Fatal(readError)
 		}
-		files = append(files, upload{name: string(rune('a'+index)) + filepath.Ext(path), contentType: contentType, data: data})
+		files = append(files, testUpload{name: string(rune('a'+index)) + filepath.Ext(path), contentType: contentType, data: data})
 	}
 	if len(files) < 4 {
-		t.Skip("corpus not available")
+		t.Fatalf("francisco/ has %d uploadable files, want at least 4", len(files))
 	}
 	return files
 }
@@ -77,7 +74,7 @@ func TestInspectCanceledBeforeStartWritesNothing(t *testing.T) {
 	executionContext, cancel := context.WithCancel(context.Background())
 	cancel()
 	recorder := httptest.NewRecorder()
-	InspectIntakeHandler(recorder, inspectRequest(executionContext, []upload{
+	InspectIntakeHandler(recorder, inspectRequest(executionContext, []testUpload{
 		{"a.png", "image/png", blank.Bytes()}, {"b.png", "image/png", blank.Bytes()},
 	}))
 	if recorder.Body.Len() != 0 {
@@ -93,7 +90,7 @@ func TestInspectCanceledMidFlightSkipsQueuedFilesAndIsAudited(t *testing.T) {
 	integrationSetup(t)
 	executionContext, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(300*time.Millisecond, cancel)
-	audited := progressTracking.Handler{Database: testHandler.Database}.Audit("inspect", InspectIntakeHandler)
+	audited := progressTracking.Handler{Database: testHandler.Database}.Audit(progressTracking.KindInspect, InspectIntakeHandler)
 	recorder := httptest.NewRecorder()
 	started := time.Now()
 	audited(recorder, inspectRequest(executionContext, files))
@@ -103,7 +100,7 @@ func TestInspectCanceledMidFlightSkipsQueuedFilesAndIsAudited(t *testing.T) {
 		t.Fatalf("canceled inspect wrote a body (%d bytes)", recorder.Body.Len())
 	}
 	row, details := latestAudit(t, "inspect")
-	if row.Status != database.RunFailed || !strings.Contains(details.Error, "canceled") {
+	if row.Status != progressTracking.RunFailed || !strings.Contains(details.Error, "canceled") {
 		t.Fatalf("audit status %q error %q, want failed / context canceled", row.Status, details.Error)
 	}
 	unprocessed := 0

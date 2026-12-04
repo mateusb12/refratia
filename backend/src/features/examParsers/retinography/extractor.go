@@ -9,11 +9,10 @@ import (
 	"image/color"
 	_ "image/jpeg"
 	"image/png"
-	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 
+	"refratia/backend/src/shared/ocr"
 	"refratia/backend/src/shared/profiling"
 	progress "refratia/backend/src/shared/progress"
 )
@@ -22,7 +21,6 @@ const (
 	roiWidthPercent  = 45
 	roiHeightPercent = 40
 	upscaleFactor    = 4
-	tesseractPSM     = "6"
 )
 
 type Record struct {
@@ -118,10 +116,30 @@ func firstGroup(
 	return strings.TrimSpace(match[1])
 }
 
-func Extract(
-	ctx context.Context,
-	data []byte,
-) (Result, error) {
+// ModeCornea is the legend mode of an anterior-segment photo: the same camera
+// shoots the anterior segment, a recognised out-of-protocol image rather than a
+// retinography or an extraction failure.
+const ModeCornea = "Cornea"
+
+// Mode reads only the image legend's Mode line: ModeCornea for an
+// anterior-segment photo, otherwise the mode as printed.
+func Mode(ctx context.Context, data []byte) (string, error) {
+	text, err := readLegend(ctx, data)
+	if err != nil {
+		return "", err
+	}
+	return legendMode(text), nil
+}
+
+func legendMode(text string) string {
+	mode := firstGroup(modePattern, text)
+	if strings.HasPrefix(strings.ToLower(mode), "cornea") {
+		return ModeCornea
+	}
+	return mode
+}
+
+func readLegend(ctx context.Context, data []byte) (string, error) {
 	progress.Report(
 		ctx,
 		5,
@@ -133,7 +151,7 @@ func Extract(
 		bytes.NewReader(data),
 	)
 	if err != nil {
-		return Result{}, fmt.Errorf(
+		return "", fmt.Errorf(
 			"retinografia: imagem inválida: %w",
 			err,
 		)
@@ -148,7 +166,7 @@ func Extract(
 
 	processed, err := preprocess(src)
 	if err != nil {
-		return Result{}, err
+		return "", err
 	}
 
 	progress.Report(
@@ -158,10 +176,22 @@ func Extract(
 		"Executando OCR da legenda",
 	)
 
-	text, err := runTesseractText(
-		ctx,
-		processed,
-	)
+	text, err := ocr.Recognize(ctx, processed, 6, "", false)
+	if err != nil {
+		return "", fmt.Errorf("retinografia: %w", err)
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", errors.New("retinografia: OCR vazio")
+	}
+	return text, nil
+}
+
+func Extract(
+	ctx context.Context,
+	data []byte,
+) (Result, error) {
+	text, err := readLegend(ctx, data)
 	if err != nil {
 		return Result{}, err
 	}
@@ -173,11 +203,8 @@ func Extract(
 		"Interpretando ID, olho e horário",
 	)
 
-	// The same camera also shoots the anterior segment ("Mode Cornea"). That
-	// is a recognised out-of-protocol image, not a retinography and not an
-	// extraction failure: report the mode so the caller can classify it.
-	if mode := strings.ToLower(firstGroup(modePattern, text)); strings.HasPrefix(mode, "cornea") {
-		return Result{Mode: "Cornea"}, nil
+	if legendMode(text) == ModeCornea {
+		return Result{Mode: ModeCornea}, nil
 	}
 
 	// err carries only the names of the missing legend fields, never OCR text
@@ -432,73 +459,4 @@ func resizeGrayBilinear(
 	}
 
 	return dst
-}
-
-func runTesseractText(
-	ctx context.Context,
-	pngData []byte,
-) (string, error) {
-	input, err := os.CreateTemp(
-		"",
-		"refratia-retinography-*.png",
-	)
-	if err != nil {
-		return "", err
-	}
-
-	path := input.Name()
-	defer os.Remove(path)
-
-	if _, err := input.Write(pngData); err != nil {
-		_ = input.Close()
-		return "", err
-	}
-
-	if err := input.Close(); err != nil {
-		return "", err
-	}
-
-	command := exec.CommandContext(
-		ctx,
-		"tesseract",
-		path,
-		"stdout",
-		"-l",
-		"eng",
-		"--psm",
-		tesseractPSM,
-	)
-
-	// Bypasses ocr.Recognize: one tesseract process per call, in every build.
-	span := profiling.Start(ctx, "proc.tesseract").Set("site", "retinography").Set("psm", tesseractPSM).Caller("/retinography.runTesseractText")
-	output, err := command.CombinedOutput()
-	span.EndCmd(command, err)
-	if err != nil {
-		return "", fmt.Errorf(
-			"retinografia: tesseract: %s: %w",
-			strings.TrimSpace(string(output)),
-			err,
-		)
-	}
-
-	text := strings.TrimSpace(
-		string(output),
-	)
-
-	if text == "" {
-		return "", errors.New(
-			"retinografia: OCR vazio",
-		)
-	}
-
-	return text, nil
-}
-
-func compactText(
-	value string,
-) string {
-	return strings.Join(
-		strings.Fields(value),
-		" ",
-	)
 }

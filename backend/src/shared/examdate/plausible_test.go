@@ -24,13 +24,13 @@ func TestPlausibleBirth(t *testing.T) {
 }
 
 func TestFromSlashOrderUsesDeclaredOrder(t *testing.T) {
-	if got := FromSlashOrder("05/12/1967", "MDY"); got != "1967-05-12" {
+	if got := FromSlashOrder("05/12/1967", MDY); got != "1967-05-12" {
 		t.Fatalf("MDY: %q", got)
 	}
-	if got := FromSlashOrder("05/12/1967", "DMY"); got != "1967-12-05" {
+	if got := FromSlashOrder("05/12/1967", DMY); got != "1967-12-05" {
 		t.Fatalf("DMY: %q", got)
 	}
-	if got := FromSlashOrder("13/12/1967", "MDY"); got != "" {
+	if got := FromSlashOrder("13/12/1967", MDY); got != "" {
 		t.Fatalf("invalid MDY must fail, got %q", got)
 	}
 }

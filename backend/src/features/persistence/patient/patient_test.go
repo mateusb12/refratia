@@ -132,6 +132,12 @@ func TestMergePatientCaseReplacesOnlyIncomingEye(t *testing.T) {
 	}
 }
 
+// mergedSourceFiles merges two source_files lists through Merge.
+func mergedSourceFiles(existing, incoming []any) []any {
+	merged := Merge(map[string]any{"source_files": existing}, map[string]any{"source_files": incoming})
+	return merged["source_files"].([]any)
+}
+
 func TestMergeSourceFilesDeduplicatesBySHA256(t *testing.T) {
 	existing := []any{
 		map[string]any{
@@ -151,7 +157,7 @@ func TestMergeSourceFilesDeduplicatesBySHA256(t *testing.T) {
 		},
 	}
 
-	merged := mergeSourceFiles(existing, incoming)
+	merged := mergedSourceFiles(existing, incoming)
 
 	if len(merged) != 2 {
 		t.Fatalf("expected 2 unique sources, got %d", len(merged))
@@ -183,7 +189,7 @@ func TestMergeSourceFilesReplacesSameExamAndEye(t *testing.T) {
 		},
 	}
 
-	merged := mergeSourceFiles(existing, incoming)
+	merged := mergedSourceFiles(existing, incoming)
 
 	if len(merged) != 2 {
 		t.Fatalf("expected current OD + preserved OS, got %d sources", len(merged))
@@ -227,7 +233,7 @@ func TestMergeSourceFilesKeepsExistingPathForExactReupload(t *testing.T) {
 		},
 	}
 
-	merged := mergeSourceFiles(existing, incoming)
+	merged := mergedSourceFiles(existing, incoming)
 
 	if len(merged) != 1 {
 		t.Fatalf("expected one source, got %d", len(merged))
@@ -314,32 +320,6 @@ func TestMergePatientCaseRebuildsPentacamSourceInEyeOrder(t *testing.T) {
 	}
 }
 
-func TestPatientIdentityUsesDocumentDateOrderInsteadOfModelNormalizedDate(t *testing.T) {
-	analysis := map[string]any{
-		"patient": map[string]any{
-			"full_name": "PACIENTE TESTE SILVA",
-			"birth_date": map[string]any{
-				"normalized": "1980-04-03",
-			},
-		},
-		"verificacao_identidade": []any{
-			map[string]any{
-				"nascimento_lido": "03/04/1980",
-				"timestamp_lido":  "08/31/2026 10:15:00",
-			},
-		},
-	}
-
-	identity, ok := Identity(analysis)
-	if !ok {
-		t.Fatal("expected patient identity to be deterministically resolved")
-	}
-
-	if identity != "paciente silva teste|1980-03-04" {
-		t.Fatalf("unexpected identity: %q", identity)
-	}
-}
-
 func TestPatientIdentityMatchesBothObservedPentacamShapes(t *testing.T) {
 	od := map[string]any{
 		"patient": map[string]any{
@@ -407,25 +387,6 @@ func TestPatientIdentityRejectsAmbiguousSlashDateWithoutContext(t *testing.T) {
 	}
 }
 
-func TestSourceExamArrayMatchesRealPentacamShape(t *testing.T) {
-	source := map[string]any{
-		"exam": []any{"pentacam_corneal_tomography"},
-		"eye":  "OD",
-	}
-
-	if sourceExamName(source) != "pentacam_corneal_tomography" {
-		t.Fatal("single-item exam array should resolve to its exam name")
-	}
-
-	if !sourceHasExam(source, "pentacam_corneal_tomography") {
-		t.Fatal("source should match Pentacam")
-	}
-
-	if sourceGroupKey(source) != "pentacam_corneal_tomography|OD" {
-		t.Fatalf("unexpected source group: %q", sourceGroupKey(source))
-	}
-}
-
 func TestMergeSourceFilesReplacesEyeWhenExamIsArray(t *testing.T) {
 	existing := []any{
 		map[string]any{
@@ -451,7 +412,7 @@ func TestMergeSourceFilesReplacesEyeWhenExamIsArray(t *testing.T) {
 		},
 	}
 
-	merged := mergeSourceFiles(existing, incoming)
+	merged := mergedSourceFiles(existing, incoming)
 
 	paths := map[string]bool{}
 	for _, raw := range merged {

@@ -6,10 +6,8 @@ import {
   LoaderCircle,
 } from 'lucide-react'
 
-import type {
-  IntakeFileProgressState,
-  IntakeFileProcessingStatus,
-} from './intakeProgress'
+import { formatFileSize } from '../../shared/format'
+import { WAITING_FILE_PROGRESS, type IntakeFileProgressState, type IntakeFileProcessingStatus } from './intakeProgress'
 
 interface IntakeFileProgressItemProps {
   file: File
@@ -17,38 +15,12 @@ interface IntakeFileProgressItemProps {
   last: boolean
 }
 
-function formatProcessingDuration(
-  startedAtMs?: number,
-  finishedAtMs?: number,
-) {
-  if (!startedAtMs) {
-    return ''
-  }
-
-  const endTimeMs =
-    finishedAtMs ??
-    Date.now()
-
-  const totalSeconds =
-    Math.max(
-      0,
-      Math.floor(
-        (endTimeMs - startedAtMs) /
-          1000,
-      ),
-    )
-
-  const minutes =
-    Math.floor(totalSeconds / 60)
-
-  const seconds =
-    totalSeconds % 60
-
-  if (minutes === 0) {
-    return `${seconds}s`
-  }
-
-  return `${minutes}m${String(seconds).padStart(2, '0')}s`
+function formatProcessingDuration(startedAtMs?: number, finishedAtMs?: number) {
+  if (!startedAtMs) return ''
+  const totalSeconds = Math.max(0, Math.floor(((finishedAtMs ?? Date.now()) - startedAtMs) / 1000))
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return minutes === 0 ? `${seconds}s` : `${minutes}m${String(seconds).padStart(2, '0')}s`
 }
 
 function statusLabel(
@@ -168,13 +140,7 @@ export default function IntakeFileProgressItem({
   progress,
   last,
 }: IntakeFileProgressItemProps) {
-  const current =
-    progress ?? {
-      percent: 0,
-      status: 'waiting' as const,
-      stage: '',
-      message: 'Aguardando processamento',
-    }
+  const current = progress ?? WAITING_FILE_PROGRESS
 
   const classes =
     statusClasses(current.status)
@@ -238,7 +204,7 @@ export default function IntakeFileProgressItem({
 
             <span className="mt-1 block text-[11px] text-text-muted">
               {metadata ||
-                `${(file.size / 1024 / 1024).toFixed(2)} MB`}
+                formatFileSize(file.size)}
             </span>
           </div>
 

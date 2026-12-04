@@ -46,7 +46,7 @@ func TestMedoidAxisIgnoresOneMisreadRow(t *testing.T) {
 func TestZeroConfusionsRecoverSlashedZero(t *testing.T) {
 	has := func(token string, want float64) bool {
 		for _, c := range zeroConfusions(token) {
-			if c.value == want && validOnGrid(0, want) || c.value == want && want <= 180 {
+			if c.value == want {
 				return true
 			}
 		}

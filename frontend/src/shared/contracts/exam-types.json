@@ -1,0 +1,89 @@
+[
+  {
+    "key": "pentacam_corneal_tomography",
+    "label": "Tomografia corneana Pentacam",
+    "shortLabel": "Pentacam",
+    "protocol": "official",
+    "filenameLabel": "PENTACAM",
+    "filenameAliases": [
+      "PENTACAM"
+    ]
+  },
+  {
+    "key": "iol_calculation",
+    "label": "Cálculo de lente intraocular",
+    "shortLabel": "Biometria / EyeSuite",
+    "protocol": "official",
+    "filenameLabel": "EYESUITE",
+    "filenameAliases": [
+      "EYESUITE",
+      "BIOMETRIA",
+      "BIO"
+    ]
+  },
+  {
+    "key": "refractometry",
+    "label": "Refratometria",
+    "shortLabel": "Auto-refrator / refratometria",
+    "protocol": "official",
+    "filenameLabel": "AUTO",
+    "filenameAliases": [
+      "AUTO"
+    ]
+  },
+  {
+    "key": "specular_microscopy",
+    "label": "Microscopia especular",
+    "shortLabel": "Microscopia especular",
+    "protocol": "official",
+    "filenameLabel": "MICROSCOPIA_ESPECULAR",
+    "filenameAliases": [
+      "MICROSCOPIA_ESPECULAR",
+      "MICROSCOPIA ESPECULAR",
+      "MICROSCOPIA"
+    ],
+    "forcedEye": "AO"
+  },
+  {
+    "key": "fundus_retinography",
+    "label": "Retinografia de fundo de olho",
+    "shortLabel": "Retinografia",
+    "protocol": "official",
+    "filenameLabel": "RETINA",
+    "filenameAliases": [
+      "RETINA"
+    ]
+  },
+  {
+    "key": "oct_retina",
+    "label": "OCT de retina",
+    "shortLabel": "OCT de retina",
+    "protocol": "official",
+    "filenameLabel": "OCT",
+    "filenameAliases": [
+      "OCT"
+    ]
+  },
+  {
+    "key": "anterior_segment_photo",
+    "label": "Foto de segmento anterior",
+    "shortLabel": "Segmento anterior",
+    "protocol": "out_of_protocol",
+    "filenameLabel": "ANTSEG",
+    "filenameAliases": [
+      "ANTSEG",
+      "CORNEA"
+    ]
+  },
+  {
+    "key": "corneal_topography_other",
+    "label": "Topografia corneana (outro aparelho)",
+    "shortLabel": "Topografia",
+    "protocol": "out_of_protocol",
+    "filenameLabel": "TOPO",
+    "filenameAliases": [
+      "TOPO",
+      "TOPOGRAFIA"
+    ]
+  }
+]

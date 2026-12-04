@@ -2,7 +2,7 @@ package exams
 
 import (
 	"path/filepath"
-	"refratia/backend/src/features/fileIdentification/classification"
+	"refratia/backend/src/shared/examtype"
 	"strings"
 )
 
@@ -154,7 +154,7 @@ func ClassifySourceFiles(
 			classifications[filename] =
 				examSourceClassification{
 					Exam: examKey,
-					Eye: classification.EyeFromFilename(
+					Eye: examtype.EyeFromFilename(
 						filename,
 					),
 				}

@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"refratia/backend/src/features/intake/progressTracking"
-	"refratia/backend/src/shared/database"
 )
 
 func postFiles(t *testing.T, handler http.HandlerFunc, files map[string][]byte) *httptest.ResponseRecorder {
@@ -34,9 +33,9 @@ func postFiles(t *testing.T, handler http.HandlerFunc, files map[string][]byte) 
 	return recorder
 }
 
-func latestAudit(t *testing.T, kind string) (database.IntakeRun, progressTracking.Details) {
+func latestAudit(t *testing.T, kind string) (progressTracking.IntakeRun, progressTracking.Details) {
 	t.Helper()
-	var row database.IntakeRun
+	var row progressTracking.IntakeRun
 	if findError := testHandler.Database.Where("kind = ?", kind).Order("id DESC").First(&row).Error; findError != nil {
 		t.Fatal(findError)
 	}
@@ -52,12 +51,12 @@ func TestAuditRecordsInspectRunAndFiles(t *testing.T) {
 	var blank bytes.Buffer
 	png.Encode(&blank, image.NewGray(image.Rect(0, 0, 40, 20)))
 
-	audited := progressTracking.Handler{Database: testHandler.Database}.Audit("inspect", InspectIntakeHandler)
+	audited := progressTracking.Handler{Database: testHandler.Database}.Audit(progressTracking.KindInspect, InspectIntakeHandler)
 	if response := postFiles(t, audited, map[string][]byte{"blank.png": blank.Bytes()}); response.Code != http.StatusOK {
 		t.Fatalf("inspect status %d: %s", response.Code, response.Body.String())
 	}
 	row, details := latestAudit(t, "inspect")
-	if row.Status != database.RunDone || details.HTTPStatus != http.StatusOK || details.Error != "" || len(details.Files) != 1 {
+	if row.Status != progressTracking.RunDone || details.HTTPStatus != http.StatusOK || details.Error != "" || len(details.Files) != 1 {
 		t.Fatalf("unexpected audit: %+v", details)
 	}
 	if file := details.Files[0]; file.Filename != "blank.png" || file.SHA256 == "" || file.Outcome != "unrecognized" {
@@ -69,7 +68,7 @@ func TestAuditRecordsInspectRunAndFiles(t *testing.T) {
 		t.Fatalf("expected an error for an empty upload, got %d", response.Code)
 	}
 	row, details = latestAudit(t, "inspect")
-	if row.Status != database.RunFailed || details.HTTPStatus < 400 || details.Error == "" {
+	if row.Status != progressTracking.RunFailed || details.HTTPStatus < 400 || details.Error == "" {
 		t.Fatalf("error not audited: %+v", details)
 	}
 }

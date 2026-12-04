@@ -32,3 +32,4 @@ backend/testinfra/garage.toml
 backend/testinfra/.garage-key
 backend/benchmark/out/
 backend/backend
+__pycache__/

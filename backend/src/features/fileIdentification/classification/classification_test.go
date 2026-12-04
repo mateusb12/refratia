@@ -3,6 +3,8 @@ package classification
 import (
 	"strings"
 	"testing"
+
+	"refratia/backend/src/shared/examtype"
 )
 
 func TestParseClassificationsNormalizesContractKeys(
@@ -127,35 +129,6 @@ func TestCanonicalExamFilename(
 	}
 }
 
-func TestCanonicalClassificationFromFilename(
-	t *testing.T,
-) {
-	examType, eye, ok :=
-		CanonicalClassificationFromFilename(
-			"PENTACAM__OD__DANIELA_NOGUEIRA__20260921_093937.pdf",
-		)
-
-	if !ok ||
-		examType != "pentacam_corneal_tomography" ||
-		eye != "OD" {
-		t.Fatalf(
-			"unexpected classification: %q %q %v",
-			examType,
-			eye,
-			ok,
-		)
-	}
-
-	if _, _, ok :=
-		CanonicalClassificationFromFilename(
-			"arquivo-sem-padrao.pdf",
-		); ok {
-		t.Fatal(
-			"non-canonical filename was recognized",
-		)
-	}
-}
-
 func TestClassificationFromNewFilenameFormat(t *testing.T) {
 	tests := []struct {
 		name, examType, eye string
@@ -168,7 +141,7 @@ func TestClassificationFromNewFilenameFormat(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		examType, eye, ok := CanonicalClassificationFromFilename(test.name)
+		examType, eye, ok := examtype.FromFilename(test.name)
 		if !ok || examType != test.examType || eye != test.eye {
 			t.Fatalf("%q classified as %q/%q/%v", test.name, examType, eye, ok)
 		}
@@ -187,7 +160,7 @@ func TestClassificationFromFlexibleFilenameFormat(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		examType, eye, ok := CanonicalClassificationFromFilename(test.name)
+		examType, eye, ok := examtype.FromFilename(test.name)
 		if !ok || examType != test.examType || eye != test.eye {
 			t.Fatalf("%q classified as %q/%q/%v", test.name, examType, eye, ok)
 		}
@@ -220,7 +193,7 @@ func TestCanonicalExamFilenameIsUniquePerFileAndReparses(t *testing.T) {
 	if !strings.HasPrefix(CanonicalExamFilename("Ana", "refractometry", "AO", "jpeg", "cc"), "AUTO__AO__ANA__") {
 		t.Fatal("refractometry must be labelled AUTO")
 	}
-	if exam, eye, ok := CanonicalClassificationFromFilename(a); !ok || exam != "fundus_retinography" || eye != "OD" {
+	if exam, eye, ok := examtype.FromFilename(a); !ok || exam != "fundus_retinography" || eye != "OD" {
 		t.Fatalf("canonical name must reparse, got %q %q %v", exam, eye, ok)
 	}
 }
@@ -231,17 +204,18 @@ func TestOutOfProtocolTypesAreInTheVocabulary(t *testing.T) {
 		"ANTSEG OD EXAMPLE.jpeg":              "anterior_segment_photo",
 		"EXAMPLE TOPO OD.pdf":                 "corneal_topography_other",
 	} {
-		got, _, ok := CanonicalClassificationFromFilename(name)
+		got, _, ok := examtype.FromFilename(name)
 		if !ok || got != want {
 			t.Errorf("%q => %q,%v want %q", name, got, ok, want)
 		}
 	}
 	for key, label := range map[string]string{"anterior_segment_photo": "ANTSEG", "corneal_topography_other": "TOPO"} {
-		if got, ok := ExamTypeFromContract(key); !ok || got != label {
-			t.Errorf("ExamTypeFromContract(%q)=%q,%v", key, got, ok)
+		if got := CanonicalExamFilename("Ana", key, "OD", "jpeg", ""); !strings.HasPrefix(got, label+"__OD__") {
+			t.Errorf("CanonicalExamFilename(%q)=%q, want label %s", key, got, label)
 		}
-		if got, ok := ContractExamType(label); !ok || got != key {
-			t.Errorf("ContractExamType(%q)=%q,%v", label, got, ok)
+		parsed, err := ParseClassifications([]string{`[{"sha256":"s","examType":"` + label + `","eye":"OD"}]`})
+		if err != nil || parsed["s"].ExamType != key {
+			t.Errorf("ParseClassifications(%q)=%+v,%v", label, parsed, err)
 		}
 	}
 }

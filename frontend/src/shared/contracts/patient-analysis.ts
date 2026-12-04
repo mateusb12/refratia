@@ -1,23 +1,4 @@
-export type Eye = 'OD' | 'OS' | 'AO'
-
-export const eyeLabel = (eye: string) => (eye === 'OS' ? 'OE' : eye)
-
-export type ExamKey =
-  | 'fundus_retinography'
-  | 'iol_calculation'
-  | 'refractometry'
-  | 'oct_retina'
-  | 'pentacam_corneal_tomography'
-  | 'specular_microscopy'
-
-export const examLabels: Record<string, string> = {
-  fundus_retinography: 'Retinografia de fundo de olho',
-  iol_calculation: 'Cálculo de lente intraocular',
-  refractometry: 'Refratometria',
-  oct_retina: 'OCT de retina',
-  pentacam_corneal_tomography: 'Tomografia corneana Pentacam',
-  specular_microscopy: 'Microscopia especular',
-}
+import type { Eye, ExamKey } from './examCatalog.ts'
 
 export interface ExamPayload {
   source: string[]
@@ -36,7 +17,6 @@ export interface IntakeAnalysis {
   generated_on: string
   language: string
   patient: PatientInfo
-  facility?: Record<string, unknown>
   conventions?: Record<string, unknown>
   source_files: Array<Record<string, unknown>>
   exams: Partial<Record<ExamKey, ExamPayload>>
@@ -73,7 +53,7 @@ export interface PatientChangePreview {
 
 export interface IntakePreview {
   intakeId: string
-  files: Array<{ filename: string; originalFilename?: string; canonicalFilename?: string; contentType: string; size: number; sha256: string; signed_url?: string }>
+  files: Array<{ filename: string; canonicalFilename?: string; contentType: string; size: number; sha256: string; signed_url?: string }>
   analysis: IntakeAnalysis
   patientMatch: PatientMatch
   changePreview: PatientChangePreview | null
@@ -83,7 +63,6 @@ export interface IntakePreview {
 export interface ClaudeAnonymizationPreview {
   token: string
   files: Array<{ filename: string; contentType: string; size: number; signed_url?: string }>
-  message: string
 }
 
 export function isIntakePreview(value: unknown): value is IntakePreview {

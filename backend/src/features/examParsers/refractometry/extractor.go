@@ -67,7 +67,7 @@ func ExtractImage(executionContext context.Context, data []byte) (map[string]any
 	for _, row := range ocr.GroupRows(words, tolerance) {
 		text := ocr.RowText(row)
 		if examTimestamp == "" {
-			examTimestamp = examdate.FromOCR(text)
+			examTimestamp, _ = examdate.Parse(text, examdate.DMY)
 		}
 		if pdMatch := pupillaryDistancePattern.FindStringSubmatch(text); pdMatch != nil && !hasPD {
 			if distance, parseError := strconv.ParseFloat(pdMatch[1], 64); parseError == nil && distance >= 40 && distance <= 80 {
@@ -169,14 +169,18 @@ func abs(v int) int {
 
 // readVariants are the independent preprocessing/PSM combinations whose
 // readings are voted for one AVE row.
-var readVariants = []struct {
-	scale, binarize, psm int
-	thicken              bool
-}{
-	{2, 0, 7, false}, {3, 0, 7, false}, {3, 0, 13, false},
-	{2, 55, 7, true}, {3, 55, 7, true}, {3, 65, 7, true}, {3, 65, 13, true},
-	{2, 60, 7, false}, {3, 60, 7, false},
-}
+var readVariants = func() []ocr.Variant {
+	variants := []ocr.Variant{
+		{Scale: 2, PSM: 7}, {Scale: 3, PSM: 7}, {Scale: 3, PSM: 13},
+		{Scale: 2, Binarize: 55, Thicken: true, PSM: 7}, {Scale: 3, Binarize: 55, Thicken: true, PSM: 7},
+		{Scale: 3, Binarize: 65, Thicken: true, PSM: 7}, {Scale: 3, Binarize: 65, Thicken: true, PSM: 13},
+		{Scale: 2, Binarize: 60, PSM: 7}, {Scale: 3, Binarize: 60, PSM: 7},
+	}
+	for i := range variants {
+		variants[i].Whitelist = "0123456789.+-AVE"
+	}
+	return variants
+}()
 
 // strictReading is a printed measurement row (no AVE label).
 var strictReading = regexp.MustCompile(`([+-]?\d{1,2}\.\d{2})\s*([+-]?\d{1,2}\.\d{2})\s*(\d{1,3})`)
@@ -251,26 +255,10 @@ func voteRow(ctx context.Context, img image.Image, rect image.Rectangle, format 
 	for i := range rv.strong {
 		rv.strong[i], rv.weak[i] = map[float64]int{}, map[float64]int{}
 	}
-	for _, v := range readVariants {
-		gray := ocr.PrepareGray(img, rect, v.scale, 0)
-		ocr.AutoContrast(gray)
-		if v.binarize > 0 {
-			gray = ocr.Binarize(gray, v.binarize)
-		}
-		if v.thicken {
-			gray = ocr.ThickenDark(gray)
-		}
-		encoded, err := ocr.EncodePNG(gray)
-		if err != nil {
-			continue
-		}
-		text, err := ocr.RunTesseractText(ctx, encoded, v.psm, "0123456789.+-AVE")
-		if err != nil {
-			continue
-		}
+	ocr.ReadVariants(ctx, img, rect, readVariants, func(_ ocr.Variant, text string) bool {
 		m := format.FindStringSubmatch(text)
 		if m == nil {
-			continue
+			return true
 		}
 		var perColumn [3][]candidate
 		usable := true
@@ -285,7 +273,7 @@ func voteRow(ctx context.Context, img image.Image, rect image.Rectangle, format 
 			}
 		}
 		if !usable {
-			continue
+			return true
 		}
 		rv.reads++
 		for i := 0; i < 3; i++ {
@@ -304,7 +292,8 @@ func voteRow(ctx context.Context, img image.Image, rect image.Rectangle, format 
 				rv.strong[i][closest[0].value]++
 			}
 		}
-	}
+		return true
+	})
 	return rv
 }
 

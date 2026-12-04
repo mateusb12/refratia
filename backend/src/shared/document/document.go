@@ -13,22 +13,17 @@ import (
 // OCRWords runs Tesseract in TSV mode with the given page segmentation mode
 // and returns the recognised word boxes.
 func OCRWords(executionContext context.Context, pngData []byte, psm int) ([]ocr.Word, error) {
-	tsv, ocrError := ocr.RunTesseractTSVWithPSM(executionContext, pngData, psm)
+	tsv, ocrError := ocr.Recognize(executionContext, pngData, psm, "", true)
 	if ocrError != nil {
 		return nil, ocrError
 	}
-	words, _, parseError := ocr.ParseTSVWords(tsv)
-	if parseError != nil {
-		return nil, parseError
-	}
+	words, _ := ocr.ParseTSVWords(tsv)
 	return words, nil
 }
 
 // OCRRegionWords converts region of source to grayscale (upscaled by scale,
 // no threshold), encodes it as PNG and returns the OCR word boxes in the
-// coordinates of that processed image. Encode and OCR errors are returned;
-// a TSV parse error is ignored and the parsed words are kept, as every
-// region caller did before this helper existed.
+// coordinates of that processed image.
 func OCRRegionWords(
 	executionContext context.Context,
 	source image.Image,
@@ -40,12 +35,7 @@ func OCRRegionWords(
 	if encodeError != nil {
 		return nil, encodeError
 	}
-	tsv, ocrError := ocr.RunTesseractTSVWithPSM(executionContext, encoded, psm)
-	if ocrError != nil {
-		return nil, ocrError
-	}
-	words, _, _ := ocr.ParseTSVWords(tsv)
-	return words, nil
+	return OCRWords(executionContext, encoded, psm)
 }
 
 // RowsText groups words into rows within tolerance pixels and returns one

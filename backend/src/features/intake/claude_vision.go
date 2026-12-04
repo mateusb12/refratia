@@ -9,53 +9,30 @@ package intake
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
-	"path/filepath"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 
 	"refratia/backend/src/features/examParsers/eyesuite"
 	"refratia/backend/src/features/examParsers/pentacam"
 	"refratia/backend/src/features/fileIdentification/extractionfields"
+	"refratia/backend/src/shared/config"
+	"refratia/backend/src/shared/examdate"
+	"refratia/backend/src/shared/examtype"
+	"refratia/backend/src/shared/httpresponse"
 	"refratia/backend/src/shared/parallelwork"
 	progress "refratia/backend/src/shared/progress"
 )
-
-// defaultClaudeVisionModel: Sonnet 5.5 matched Opus 5.5 on every verified field
-// and verdict of the 2026-11-25 comparison at ~54% of the cost.
-// CLAUDE_VISION_MODEL overrides it (e.g. claude-opus-5-5).
-const defaultClaudeVisionModel = "claude-sonnet-5-5"
-
-func claudeVisionModel() string {
-	if model := strings.TrimSpace(os.Getenv("CLAUDE_VISION_MODEL")); model != "" {
-		return model
-	}
-	return defaultClaudeVisionModel
-}
-
-// claudeVisionExams are the exams Claude may extract (the protocol exams with
-// numeric spec fields). Others stay with the OCR engine.
-var claudeVisionExams = []string{"iol_calculation", "pentacam_corneal_tomography", "specular_microscopy", "refractometry"}
-
-// claudeDateOrder is the device convention for printed slash dates. Only the
-// Pentacam prints MM/DD/YYYY; EyeSuite, NIDEK and the BR refractometers DMY.
-func claudeDateOrder(examKey string) string {
-	if examKey == "pentacam_corneal_tomography" {
-		return "MDY"
-	}
-	return "DMY"
-}
 
 // ClaudeVisionStatus is what the upload UI needs to enable the engine.
 type ClaudeVisionStatus struct {
@@ -65,76 +42,29 @@ type ClaudeVisionStatus struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-func claudeVisionStatus() ClaudeVisionStatus {
-	if path := os.Getenv("CLAUDE_VISION_FIXTURE"); path != "" {
-		if _, err := os.Stat(path); err != nil {
+func claudeVisionStatus(claude config.Claude) ClaudeVisionStatus {
+	if claude.Fixture != "" {
+		if _, err := os.Stat(claude.Fixture); err != nil {
 			return ClaudeVisionStatus{Reason: "CLAUDE_VISION_FIXTURE aponta para um arquivo inexistente"}
 		}
-		return ClaudeVisionStatus{Available: true, Mode: "fixture", Model: claudeVisionModel()}
+		return ClaudeVisionStatus{Available: true, Mode: "fixture", Model: claude.Model}
 	}
-	if os.Getenv("ANTHROPIC_API_KEY") == "" {
+	if claude.APIKey == "" {
 		return ClaudeVisionStatus{Reason: "ANTHROPIC_API_KEY não configurada no backend"}
 	}
-	return ClaudeVisionStatus{Available: true, Mode: "live", Model: claudeVisionModel()}
+	return ClaudeVisionStatus{Available: true, Mode: "live", Model: claude.Model}
 }
 
-// ExtractionEnginesHandler: GET /api/intakes/engines.
-func ExtractionEnginesHandler(responseWriter http.ResponseWriter, request *http.Request) {
+// ExtractionEngines: GET /api/intakes/engines.
+func (handler Handler) ExtractionEngines(responseWriter http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
 		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	responseWriter.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(responseWriter).Encode(map[string]any{
+	httpresponse.WriteJSON(responseWriter, http.StatusOK, map[string]any{
 		"ocr":    map[string]any{"available": true},
-		"claude": claudeVisionStatus(),
+		"claude": claudeVisionStatus(handler.Claude),
 	})
-}
-
-func claudeApprovedDir() string {
-	if dir := os.Getenv("CLAUDE_VISION_APPROVED_DIR"); dir != "" {
-		return dir
-	}
-	return "../frontend/data"
-}
-
-// approvedAnonymizedFiles maps the SHA-256 of every anonymizer output whose
-// review status is APPROVED (a human checked the preview; the automatic OK is not
-// enough) to its path. Only these exact bytes may be sent to Claude.
-// ponytail: re-hashes on every call (a handful of PDFs); cache by mtime if the corpus grows.
-func approvedAnonymizedFiles() (map[string]string, error) {
-	dir := claudeApprovedDir()
-	reports, err := filepath.Glob(filepath.Join(dir, "_anon-review", "*", "report.json"))
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for _, report := range reports {
-		raw, err := os.ReadFile(report)
-		if err != nil {
-			continue
-		}
-		var entries []struct {
-			Output string `json:"output"`
-			Status string `json:"status"`
-		}
-		if json.Unmarshal(raw, &entries) != nil {
-			continue
-		}
-		patient := filepath.Base(filepath.Dir(report))
-		for _, entry := range entries {
-			if entry.Status != "APPROVED" {
-				continue
-			}
-			path := filepath.Join(dir, patient, "anonymized", filepath.Base(entry.Output))
-			data, err := os.ReadFile(path)
-			if err != nil {
-				continue
-			}
-			out[sha256Hex(data)] = path
-		}
-	}
-	return out, nil
 }
 
 // LocalIdentity is the patient identity optionally typed by the operator. It is attached
@@ -209,8 +139,10 @@ func claudeResultSchema(examKey string) map[string]any {
 		names = append(names, field.Name)
 	}
 	examTypes := []any{"other"}
-	for _, key := range claudeVisionExams {
-		examTypes = append(examTypes, key)
+	for _, exam := range examtype.All {
+		if claudeVisionSupports(exam.Key) {
+			examTypes = append(examTypes, exam.Key)
+		}
 	}
 	measurement := map[string]any{
 		"type":                 "object",
@@ -240,40 +172,6 @@ func claudeResultSchema(examKey string) map[string]any {
 	}
 }
 
-// claudeFieldHints tells Claude where each spec field is printed.
-var claudeFieldHints = map[string]string{
-	// Pentacam
-	"qi": "QI quality label (e.g. OK)", "k1_d": "front cornea K1", "k2_d": "front cornea K2", "km_d": "front cornea Km",
-	"astig_ant_d": "front cornea Astig.", "axis_flat_deg": "front cornea Axis (flat)", "kmax_ant_d": "K Max (Front)",
-	"pachy_thinnest_um": "Pachy Thinnest Location", "pachy_pupil_center_um": "Pachy Pupil Center", "pachy_vertex_um": "Pachy Apex / vertex (normal)",
-	"acd_ext_mm": "ACD (External)", "acd_int_mm": "ACD (Internal) from Cataract Pre-OP", "pns": "PNS (Pentacam Nucleus Staging) from Cataract Pre-OP",
-	"z40_6mm_um": "Cataract Pre-OP: total corneal Z40 at 6 mm zone", "bad_d": "Belin/Ambrósio D (final D)", "art_max_um": "Belin/Ambrósio ART max",
-	"isv": "Topometric ISV", "iva": "Topometric IVA", "iha": "Topometric IHA", "ihd": "Topometric IHD", "ki": "Topometric KI", "cki": "Topometric CKI",
-	"tkc": "Topometric TKC classification text; a printed dash is status printed_dash", "abcd_staging": "ABCD staging text (e.g. A0 B0 C0 D)",
-	"coma_z31_5mm_um": "corneal Zernike Z 3,1 coma magnitude at 5 mm zone", "coma_z31_5mm_axis_deg": "axis of that 5 mm coma", "coma_z31_6mm_um": "corneal Zernike Z 3,1 coma magnitude at 6 mm zone",
-	// EyeSuite biometry
-	"lens_status": "lens status (Phakic, Pseudophakic...)", "measurement_date": "measurement date of this eye", "al_mm": "AL", "cct_um": "CCT", "ad_mm": "AD (aqueous depth)",
-	"acd_mm": "ACD", "lt_mm": "LT", "k1_radius_mm": "K1 radius mm", "k1_axis_deg": "K1 axis", "k2_radius_mm": "K2 radius mm", "k2_axis_deg": "K2 axis",
-	"k_mean_d": "K (mean) D", "k_mean_radius_mm": "K (mean) radius mm", "astig_d": "-AST value with its sign", "astig_axis_deg": "-AST axis",
-	"wtw_mm": "WTW", "target_refraction_d": "Target refraction",
-	// Specular microscopy (NIDEK: R = OD, L = OS)
-	"cell_density_cells_mm2": "CD (cells/mm2)", "num_cells": "NUM", "avg_area_um2": "AVG", "sd_um2": "SD", "cv_pct": "CV", "max_area_um2": "MAX",
-	"min_area_um2": "MIN", "hex_pct": "HEX", "ct_um": "CT (corneal thickness)",
-	// Refractometry
-	"refraction_type": "refraction type", "sphere_d": "sphere (S)", "cylinder_d": "cylinder (C)", "axis_deg": "axis (A)", "vertex_distance_mm": "VD", "pd_mm": "PD",
-}
-
-// The 4 mm coma components (items 77/78): six signed cells of the Pentacam
-// "Aberrometry Cornea" page; the magnitude is composed by the evaluator, never
-// read, and the 5/6 mm Anéis Corneanos values are never a substitute.
-func init() {
-	for _, column := range [][2]string{{"ant", "WFA Anterior"}, {"post", "WFA Posterior"}, {"cornea", "WFA Córnea (total cornea)"}} {
-		for _, degrees := range []string{"0", "90"} {
-			claudeFieldHints["coma"+degrees+"_4mm_wfa_"+column[0]+"_um"] = fmt.Sprintf("Aberrometry Cornea page whose maximum diameter (Diâmetro Máximo) is 4.00 mm: row Coma %s°, column %s, with its printed sign; omit when that page is absent or not at 4.00 mm, never use the 5/6 mm Anéis Corneanos coma", degrees, column[1])
-		}
-	}
-}
-
 func claudePrompt(examKey string) string {
 	var catalog strings.Builder
 	for _, field := range extractionfields.Fields(examKey) {
@@ -281,7 +179,7 @@ func claudePrompt(examKey string) string {
 		if unit == "" {
 			unit = "-"
 		}
-		fmt.Fprintf(&catalog, "- %s [%s, unit %s]: %s\n", field.Name, field.Kind, unit, claudeFieldHints[field.Name])
+		fmt.Fprintf(&catalog, "- %s [%s, unit %s]: %s\n", field.Name, field.Kind, unit, examSpecs[examKey].claudeHints[field.Name])
 	}
 	return fmt.Sprintf(`You are transcribing an anonymized ophthalmology report. The operator classified it as %q.
 
@@ -299,10 +197,10 @@ Rules:
 - printed: the raw printed characters of that cell; unit: the printed unit or null; page: 1-based page number.`, examKey, catalog.String())
 }
 
-func requestClaudeFile(ctx context.Context, file UploadedFile, examKey string) (claudeFileResult, error) {
-	client := anthropic.NewClient() // ANTHROPIC_API_KEY
+func requestClaudeFile(ctx context.Context, claude config.Claude, file UploadedFile, examKey string) (claudeFileResult, error) {
+	client := anthropic.NewClient(option.WithAPIKey(claude.APIKey))
 	stream := client.Messages.NewStreaming(ctx, anthropic.MessageNewParams{
-		Model:     claudeVisionModel(),
+		Model:     claude.Model,
 		MaxTokens: 32000,
 		OutputConfig: anthropic.OutputConfigParam{
 			Effort: anthropic.OutputConfigEffortHigh,
@@ -337,73 +235,69 @@ func requestClaudeFile(ctx context.Context, file UploadedFile, examKey string) (
 	return result, nil
 }
 
-// claudeFixture: {"files": {"<sha256>": claudeFileResult}}, a recorded answer
-// replayed without calling the API (CLAUDE_VISION_FIXTURE).
-func claudeFixtureFile(file UploadedFile) (claudeFileResult, error) {
-	raw, err := os.ReadFile(os.Getenv("CLAUDE_VISION_FIXTURE"))
-	if err != nil {
-		return claudeFileResult{}, err
-	}
-	var fixture struct {
-		Files map[string]claudeFileResult `json:"files"`
-	}
-	if err := json.Unmarshal(raw, &fixture); err != nil {
-		return claudeFileResult{}, fmt.Errorf("CLAUDE_VISION_FIXTURE inválido: %w", err)
-	}
-	result, ok := fixture.Files[file.Metadata.SHA256]
-	if !ok {
-		return claudeFileResult{}, fmt.Errorf("CLAUDE_VISION_FIXTURE não tem resposta para %s", file.Metadata.Filename)
-	}
-	return result, nil
-}
-
 // claudePatientIdentity resolves the identity locally, never via Claude: the
 // operator's values when typed (validated by the handler), else the EyeSuite
 // identity panel read by the local OCR parser from the ORIGINAL documents.
 // ponytail: stops at the first sheet with a full identity (pre-fill speed); the
-// operator confirms it, so no OD/OS cross-check here.
-func claudePatientIdentity(ctx context.Context, originals []UploadedFile, typed LocalIdentity) (map[string]any, string, error) {
+// operator confirms it, so no OD/OS cross-check here. The EyeSuite readings it
+// made are returned (by SHA-256) so claudeLocalExamDates does not OCR them again.
+func claudePatientIdentity(ctx context.Context, originals []UploadedFile, typed LocalIdentity) (map[string]any, string, map[string]*eyesuite.Identity, error) {
 	if typed.FullName != "" {
 		return map[string]any{"patient": map[string]any{"full_name": typed.FullName, "birth_date": typed.BirthDate}},
-			"contexto local do operador (não enviado ao Claude)", nil
+			"contexto local do operador (não enviado ao Claude)", nil, nil
 	}
 	identity := map[string]any{}
+	readings := map[string]*eyesuite.Identity{}
 	for _, file := range originals {
-		if file.Metadata.ExamType != "iol_calculation" && file.Metadata.ExamType != "EYESUITE" {
+		if file.Metadata.ExamType != examtype.IOLCalculation {
 			continue
 		}
 		read, err := eyesuite.ExtractIdentity(ctx, file.Data)
 		if err != nil || read == nil {
 			continue
 		}
-		mergeLocalPatientIdentity(identity, file.Metadata.Filename, read.FullName, read.BirthDateRaw, read.TimestampRaw, "DMY")
+		readings[file.Metadata.SHA256] = read
+		mergeLocalPatientIdentity(identity, identityReading(file.Metadata.Filename, read.FullName, read.BirthDateRaw, read.TimestampRaw, examSpecs[examtype.IOLCalculation].dateOrder))
 		if localPatientIdentityComplete(identity) {
 			break
 		}
 	}
 	if !localPatientIdentityComplete(identity) {
-		return nil, "", errors.New("Claude Vision: nome e data de nascimento não foram lidos localmente do EyeSuite; informe-os manualmente")
+		return nil, "", readings, errors.New("Claude Vision: nome e data de nascimento não foram lidos localmente do EyeSuite; informe-os manualmente")
 	}
-	return identity, "OCR local do EyeSuite original (não enviado ao Claude)", nil
+	return identity, "OCR local do EyeSuite original (não enviado ao Claude)", readings, nil
 }
 
 // claudeLocalExamDates: the anonymizer blacks out every date, so Claude never
 // sees the exam dates (age, flow). They are read locally from the ORIGINAL
 // Pentacam/EyeSuite files and replace Claude's (time-only) reading of that file.
-func claudeLocalExamDates(ctx context.Context, originals []UploadedFile, analysis map[string]any) {
+// eyesuiteRead holds the EyeSuite identities claudePatientIdentity already read
+// (by SHA-256); only the others are OCR'd here.
+func claudeLocalExamDates(ctx context.Context, originals []UploadedFile, analysis map[string]any, eyesuiteRead map[string]*eyesuite.Identity) {
 	type examDate struct{ raw, order string }
 	reads, _ := parallelwork.Map(ctx, originals, len(originals), func(workContext context.Context, file UploadedFile) (examDate, error) {
-		switch checkpointExamKey(file.Metadata.ExamType) {
-		case "pentacam_corneal_tomography":
-			if read, err := pentacam.ExtractIdentity(workContext, file.Data); err == nil {
-				return examDate{read.ExamDateRaw, pentacam.DateOrder}, nil
+		var read examDate
+		var err error
+		switch file.Metadata.ExamType {
+		case examtype.Pentacam:
+			var identity pentacam.Identity
+			identity, err = pentacam.ExtractIdentity(workContext, file.Data)
+			read = examDate{identity.ExamDateRaw, examSpecs[examtype.Pentacam].dateOrder}
+		case examtype.IOLCalculation:
+			identity := eyesuiteRead[file.Metadata.SHA256]
+			if identity == nil {
+				identity, err = eyesuite.ExtractIdentity(workContext, file.Data)
 			}
-		case "iol_calculation":
-			if read, err := eyesuite.ExtractIdentity(workContext, file.Data); err == nil && read != nil {
-				return examDate{read.TimestampRaw, "DMY"}, nil
+			if identity != nil {
+				read = examDate{identity.TimestampRaw, examSpecs[examtype.IOLCalculation].dateOrder}
 			}
 		}
-		return examDate{}, nil
+		if err != nil {
+			// The exam date then stays as Claude read it.
+			log.Printf("intake: local exam date of %.8s not read: %v", file.Metadata.SHA256, err)
+			return examDate{}, nil
+		}
+		return read, nil
 	})
 	entries, _ := analysis["verificacao_identidade"].([]any)
 	for index, read := range reads {
@@ -419,19 +313,40 @@ func claudeLocalExamDates(ctx context.Context, originals []UploadedFile, analysi
 	}
 }
 
-func extractPatientClaude(ctx context.Context, files []UploadedFile, identity map[string]any, identitySource string) (map[string]any, error) {
-	status := claudeVisionStatus()
-	if !status.Available {
-		return nil, errors.New("Claude Vision indisponível: " + status.Reason)
+// loadClaudeFixture reads a recorded answer file: {"files": {"<sha256>":
+// claudeFileResult}}, replayed instead of calling the API.
+func loadClaudeFixture(path string) (map[string]claudeFileResult, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
+	var fixture struct {
+		Files map[string]claudeFileResult `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		return nil, fmt.Errorf("CLAUDE_VISION_FIXTURE inválido: %w", err)
+	}
+	return fixture.Files, nil
+}
+
+// extractPatientClaude: status is the engine status the handler checked.
+func extractPatientClaude(ctx context.Context, claude config.Claude, status ClaudeVisionStatus, files []UploadedFile, identity map[string]any, identitySource string) (map[string]any, error) {
 	examKeys := make([]string, len(files))
 	for index, file := range files {
 		if !file.Anonymized || file.Metadata.ContentType != "application/pdf" {
 			return nil, fmt.Errorf("%s não passou pelo gate local de anonimização; o Claude Vision não aceita documentos originais", file.Metadata.Filename)
 		}
-		examKeys[index] = checkpointExamKey(file.Metadata.ExamType)
+		examKeys[index] = file.Metadata.ExamType
 		if !claudeVisionSupports(examKeys[index]) {
 			return nil, fmt.Errorf("%s: exame %q não é suportado pelo Claude Vision", file.Metadata.Filename, file.Metadata.ExamType)
+		}
+	}
+
+	var fixture map[string]claudeFileResult
+	if status.Mode == "fixture" {
+		var err error
+		if fixture, err = loadClaudeFixture(claude.Fixture); err != nil {
+			return nil, err
 		}
 	}
 
@@ -446,10 +361,13 @@ func extractPatientClaude(ctx context.Context, files []UploadedFile, identity ma
 		progress.Report(fileContext, 10, "claude", "Claude Vision lendo "+file.Metadata.Filename)
 		var result claudeFileResult
 		var err error
-		if status.Mode == "fixture" {
-			result, err = claudeFixtureFile(file)
+		if fixture != nil {
+			var recorded bool
+			if result, recorded = fixture[file.Metadata.SHA256]; !recorded {
+				err = fmt.Errorf("CLAUDE_VISION_FIXTURE não tem resposta para %s", file.Metadata.Filename)
+			}
 		} else {
-			result, err = requestClaudeFile(fileContext, file, examKeys[index])
+			result, err = requestClaudeFile(fileContext, claude, file, examKeys[index])
 		}
 		if err == nil {
 			progress.Report(fileContext, 100, "claude", "Claude Vision concluiu "+file.Metadata.Filename)
@@ -473,12 +391,12 @@ func extractPatientClaude(ctx context.Context, files []UploadedFile, identity ma
 	analysis["extraction_notes"] = map[string]any{
 		"method":               "claude_vision",
 		"engine":               "claude_vision",
-		"model":                claudeVisionModel(),
+		"model":                claude.Model,
 		"mode":                 status.Mode,
-		"scope":                "campos de _field_spec.json com caminho no app; PDFs rasterizados pelo gate local de anonimização",
+		"scope":                "campos de field_spec.json com caminho no app; PDFs rasterizados pelo gate local de anonimização",
 		"identity_source":      identitySource,
 		"clinical_use_warning": "Extração demonstrativa: confira os valores antes de confirmar.",
-		"claude_usage":         claudeUsageSummary(claudeVisionModel(), status.Mode, results),
+		"claude_usage":         claudeUsageSummary(claude.Model, status.Mode, results),
 	}
 	analysis["claude_vision_evidence"] = evidence
 	for key, value := range identity {
@@ -490,57 +408,34 @@ func extractPatientClaude(ctx context.Context, files []UploadedFile, identity ma
 	return analysis, nil
 }
 
-func sha256Hex(data []byte) string {
-	digest := sha256.Sum256(data)
-	return hex.EncodeToString(digest[:])
-}
-
-func claudeVisionSupports(examKey string) bool {
-	for _, key := range claudeVisionExams {
-		if key == examKey {
-			return true
-		}
-	}
-	return false
-}
-
-func fileEyes(eye string) map[string]bool {
-	if eye == "AO" {
-		return map[string]bool{"OD": true, "OS": true}
-	}
-	return map[string]bool{eye: true}
-}
-
 // mergeClaudeResult validates one file's answer and writes it into analysis
 // exactly like the OCR writers: values at the spec app path, diagnostics via
 // extractionfields (invalid values removed, never coerced), TKC dash as the
-// same not_applicable/recognition hint, an identity entry with an ISO timestamp.
+// same not_applicable/recognition hint, an identity entry with an ISO
+// timestamp. It returns the file's evidence.
 func mergeClaudeResult(analysis map[string]any, file UploadedFile, examKey string, result claudeFileResult) (map[string]any, error) {
 	if result.ExamType != examKey {
 		return nil, fmt.Errorf("%s: classificado como %s, mas o Claude identificou %s; revise a classificação", file.Metadata.Filename, examKey, result.ExamType)
 	}
-	defer validateTouchedEyes(analysis, file, snapshotEyes(analysis))
+	var evidence map[string]any
+	writeFile(analysis, file, func(hints fieldHints) error {
+		evidence = writeClaudeResult(analysis, file, examKey, result, hints)
+		return nil
+	})
+	return evidence, nil
+}
 
+func writeClaudeResult(analysis map[string]any, file UploadedFile, examKey string, result claudeFileResult, fieldHints fieldHints) map[string]any {
 	fields := map[string]extractionfields.Field{}
 	for _, field := range extractionfields.Fields(examKey) {
 		fields[field.Name] = field
 	}
-	allowedEyes := fileEyes(file.Metadata.Eye)
-	order := claudeDateOrder(examKey)
+	allowedEyes := examtype.DocumentEyes(file.Metadata.Eye)
+	order := examSpecs[examKey].dateOrder
 
-	exams, _ := analysis["exams"].(map[string]any)
-	if exams == nil {
-		exams = map[string]any{}
-		analysis["exams"] = exams
-	}
-	exam, _ := exams[examKey].(map[string]any)
-	if exam == nil {
-		exam = map[string]any{"eyes": map[string]any{}}
-		exams[examKey] = exam
-	}
-	eyes := exam["eyes"].(map[string]any)
-	sources, _ := exam["source"].([]any)
-	exam["source"] = append(sources, file.Metadata.Filename)
+	exam := ensureExam(analysis, examKey)
+	eyes := ensureEyes(exam)
+	addSource(exam, file.Metadata.Filename)
 
 	rejected := []any{}
 	hints := map[string][]extractionfields.Hint{}
@@ -552,7 +447,7 @@ func mergeClaudeResult(analysis map[string]any, file UploadedFile, examKey strin
 		case !known:
 			rejected = append(rejected, map[string]any{"eye": m.Eye, "field": m.Field, "reason": "campo fora da especificação"})
 			continue
-		case !allowedEyes[m.Eye]:
+		case !slices.Contains(allowedEyes, m.Eye):
 			rejected = append(rejected, map[string]any{"eye": m.Eye, "field": m.Field, "reason": "olho diferente da classificação do arquivo"})
 			continue
 		case seen[key]:
@@ -589,7 +484,7 @@ func mergeClaudeResult(analysis map[string]any, file UploadedFile, examKey strin
 		hints[m.Eye] = append(hints[m.Eye], hint)
 	}
 	for eyeName, eyeHints := range hints {
-		setFieldHints(analysis, examKey, eyeName, eyeHints)
+		fieldHints.add(examKey, eyeName, eyeHints)
 	}
 
 	printed := ""
@@ -603,13 +498,12 @@ func mergeClaudeResult(analysis map[string]any, file UploadedFile, examKey strin
 		"confidence":         "claude_vision",
 		"method":             "claude_vision",
 	}
-	if iso, ok := parsePrintedTimestamp(printed, order); ok {
+	if iso, ok := examdate.Parse(printed, order); ok {
 		entry["timestamp_lido"] = iso
 	} else if printed != "" {
 		entry["timestamp_lido"] = printed // ambiguous: the evaluator leaves it unread
 	}
-	verification, _ := analysis["verificacao_identidade"].([]any)
-	analysis["verificacao_identidade"] = append(verification, entry)
+	appendIdentity(analysis, entry)
 
 	device := ""
 	if result.Device != nil {
@@ -627,7 +521,7 @@ func mergeClaudeResult(analysis map[string]any, file UploadedFile, examKey strin
 		"file": file.Metadata.Filename, "sha256": file.Metadata.SHA256, "exam_type": result.ExamType,
 		"device": device, "printed_exam_date": printed, "date_order": order,
 		"measurements": measurements, "rejected": rejected,
-	}, nil
+	}
 }
 
 func isPrintedDash(text string) bool {
@@ -661,7 +555,7 @@ func claudeValue(field extractionfields.Field, m claudeMeasurement, order string
 		if m.Text != nil && *m.Text != "" {
 			raw = *m.Text
 		}
-		if iso, ok := parsePrintedTimestamp(raw, order); ok {
+		if iso, ok := examdate.Parse(raw, order); ok {
 			return iso[:10], true
 		}
 	}
@@ -681,57 +575,47 @@ func setPath(root map[string]any, path []string, value any) {
 	current[path[len(path)-1]] = value
 }
 
-var (
-	// \b: a day/month never starts inside a longer number, so the tail of an ISO
-	// date ("2017-08-28" -> "17-08-28") is not read as day-month-year.
-	printedDatePattern    = regexp.MustCompile(`\b(\d{1,2})[/.-]([A-Za-z]{3}|\d{1,2})[/.-](\d{4}|\d{2})\b`)
-	printedISODatePattern = regexp.MustCompile(`\b(\d{4})-(\d{1,2})-(\d{1,2})\b`)
-	printedTimePattern    = regexp.MustCompile(`\b(\d{1,2}):(\d{2})(?::(\d{2}))?`)
-	printedMonths         = map[string]int{"JAN": 1, "FEB": 2, "FEV": 2, "MAR": 3, "APR": 4, "ABR": 4, "MAY": 5, "MAI": 5, "JUN": 6, "JUL": 7, "AUG": 8, "AGO": 8, "SEP": 9, "SET": 9, "OCT": 10, "OUT": 10, "NOV": 11, "DEC": 12, "DEZ": 12}
-)
+// claudeVisionSupports: the exam has numeric spec fields Claude may extract
+// (its spec has hints); the others stay with the OCR engine.
+func claudeVisionSupports(examKey string) bool {
+	return examSpecs[examKey].claudeHints != nil
+}
 
-// parsePrintedTimestamp turns a printed device date (and optional time) into
-// "YYYY-MM-DD[ HH:MM[:SS]]" using the device's day/month order. A month name
-// is unambiguous; otherwise order decides (MDY Pentacam, DMY the others).
-func parsePrintedTimestamp(raw, order string) (string, bool) {
-	if iso := printedISODatePattern.FindStringSubmatch(raw); iso != nil { // year first: unambiguous, device order ignored
-		raw = strings.Replace(raw, iso[0], iso[3]+"/"+iso[2]+"/"+iso[1], 1)
-		order = "DMY"
+var iolClaudeHints = map[string]string{
+	"lens_status": "lens status (Phakic, Pseudophakic...)", "measurement_date": "measurement date of this eye", "al_mm": "AL", "cct_um": "CCT", "ad_mm": "AD (aqueous depth)",
+	"acd_mm": "ACD", "lt_mm": "LT", "k1_d": "front cornea K1", "k2_d": "front cornea K2", "k1_radius_mm": "K1 radius mm", "k1_axis_deg": "K1 axis", "k2_radius_mm": "K2 radius mm", "k2_axis_deg": "K2 axis",
+	"k_mean_d": "K (mean) D", "k_mean_radius_mm": "K (mean) radius mm", "astig_d": "-AST value with its sign", "astig_axis_deg": "-AST axis",
+	"wtw_mm": "WTW", "target_refraction_d": "Target refraction",
+}
+
+// NIDEK: R = OD, L = OS.
+var specularClaudeHints = map[string]string{
+	"cell_density_cells_mm2": "CD (cells/mm2)", "num_cells": "NUM", "avg_area_um2": "AVG", "sd_um2": "SD", "cv_pct": "CV", "max_area_um2": "MAX",
+	"min_area_um2": "MIN", "hex_pct": "HEX", "ct_um": "CT (corneal thickness)",
+}
+
+var refractometryClaudeHints = map[string]string{
+	"refraction_type": "refraction type", "sphere_d": "sphere (S)", "cylinder_d": "cylinder (C)", "axis_deg": "axis (A)", "vertex_distance_mm": "VD", "pd_mm": "PD",
+}
+
+func pentacamClaudeHints() map[string]string {
+	hints := map[string]string{
+		"qi": "QI quality label (e.g. OK)", "k1_d": "front cornea K1", "k2_d": "front cornea K2", "km_d": "front cornea Km",
+		"astig_ant_d": "front cornea Astig.", "axis_flat_deg": "front cornea Axis (flat)", "kmax_ant_d": "K Max (Front)",
+		"pachy_thinnest_um": "Pachy Thinnest Location", "pachy_pupil_center_um": "Pachy Pupil Center", "pachy_vertex_um": "Pachy Apex / vertex (normal)",
+		"acd_ext_mm": "ACD (External)", "acd_int_mm": "ACD (Internal) from Cataract Pre-OP", "pns": "PNS (Pentacam Nucleus Staging) from Cataract Pre-OP",
+		"z40_6mm_um": "Cataract Pre-OP: total corneal Z40 at 6 mm zone", "bad_d": "Belin/Ambrósio D (final D)", "art_max_um": "Belin/Ambrósio ART max",
+		"isv": "Topometric ISV", "iva": "Topometric IVA", "iha": "Topometric IHA", "ihd": "Topometric IHD", "ki": "Topometric KI", "cki": "Topometric CKI",
+		"tkc": "Topometric TKC classification text; a printed dash is status printed_dash", "abcd_staging": "ABCD staging text (e.g. A0 B0 C0 D)",
+		"coma_z31_5mm_um": "corneal Zernike Z 3,1 coma magnitude at 5 mm zone", "coma_z31_5mm_axis_deg": "axis of that 5 mm coma", "coma_z31_6mm_um": "corneal Zernike Z 3,1 coma magnitude at 6 mm zone",
 	}
-	match := printedDatePattern.FindStringSubmatch(raw)
-	if match == nil {
-		return "", false
-	}
-	first, _ := strconv.Atoi(match[1])
-	year, _ := strconv.Atoi(match[3])
-	if len(match[3]) == 2 {
-		year += 2000
-	}
-	var day, month int
-	if named, ok := printedMonths[strings.ToUpper(match[2])]; ok {
-		day, month = first, named
-	} else {
-		second, err := strconv.Atoi(match[2])
-		if err != nil {
-			return "", false
-		}
-		day, month = first, second
-		if order == "MDY" {
-			day, month = second, first
-		}
-	}
-	date := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
-	if date.Day() != day || int(date.Month()) != month {
-		return "", false
-	}
-	out := date.Format("2006-01-02")
-	rest := strings.Replace(raw, match[0], "", 1)
-	if t := printedTimePattern.FindStringSubmatch(rest); t != nil {
-		hour, _ := strconv.Atoi(t[1])
-		out += fmt.Sprintf(" %02d:%s", hour, t[2])
-		if t[3] != "" {
-			out += ":" + t[3]
+	// The 4 mm coma components (items 77/78): six signed cells of the Pentacam
+	// "Aberrometry Cornea" page; the magnitude is composed by the evaluator, never
+	// read, and the 5/6 mm Anéis Corneanos values are never a substitute.
+	for _, column := range [][2]string{{"ant", "WFA Anterior"}, {"post", "WFA Posterior"}, {"cornea", "WFA Córnea (total cornea)"}} {
+		for _, degrees := range []string{"0", "90"} {
+			hints["coma"+degrees+"_4mm_wfa_"+column[0]+"_um"] = fmt.Sprintf("Aberrometry Cornea page whose maximum diameter (Diâmetro Máximo) is 4.00 mm: row Coma %s°, column %s, with its printed sign; omit when that page is absent or not at 4.00 mm, never use the 5/6 mm Anéis Corneanos coma", degrees, column[1])
 		}
 	}
-	return out, true
+	return hints
 }

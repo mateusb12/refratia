@@ -1,65 +1,58 @@
 // Package reconcile finds the drift the commit protocol (no distributed
 // transaction) can leave behind. It is REPORT-ONLY: it deletes nothing.
 //
-//	garage-case-without-sql    case folder with a marker but no patients.case_id row
-//	sql-case-without-marker    patients.case_id whose case has no paciente_compilado.json
-//	case-without-marker        case folder without paciente_compilado.json
-//	unreferenced-object        object in a case folder not referenced by the marker
-//	exam-without-object        exams row whose object is missing in Garage
+//	garage-case-without-sql             case folder with a marker but no patients.case_id row
+//	sql-case-without-marker             patients.case_id whose case has no paciente_compilado.json
+//	case-without-marker                 case folder without paciente_compilado.json
+//	unreadable-marker                   paciente_compilado.json that does not decode
+//	unreferenced-object                 object in a case folder neither referenced by the marker nor in exams (manual uploads have a row)
+//	referenced-object-without-exam-row  object the marker references with no exams row (not listed in /api/exams)
+//	exam-without-object                 exams row whose object is missing in Garage
 //
 // Findings carry case ids only (no patient names).
 package reconcile
 
 import (
 	"context"
-	"encoding/json"
 	"path"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"gorm.io/gorm"
 
-	"refratia/backend/src/shared/database"
+	"refratia/backend/src/features/persistence/exams"
+	patientfeature "refratia/backend/src/features/persistence/patient"
+	"refratia/backend/src/shared/caselayout"
 	"refratia/backend/src/shared/fileStorage"
 )
 
-const casesPrefix = "refratia/cases/"
-
 type Finding struct{ Kind, Detail string }
 
-func Run(ctx context.Context, db *gorm.DB, client fileStorage.Repository, bucket string) ([]Finding, error) {
+func Run(ctx context.Context, db *gorm.DB, store *fileStorage.Repository) ([]Finding, error) {
 	objects := map[string][]string{}
-	var token *string
-	for {
-		listed, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(casesPrefix), ContinuationToken: token})
+	for object, err := range store.ListAll(ctx, caselayout.CasesPrefix) {
 		if err != nil {
 			return nil, err
 		}
-		for _, object := range listed.Contents {
-			key := aws.ToString(object.Key)
-			rest := key[len(casesPrefix):]
-			caseID := rest
-			for i := 0; i < len(rest); i++ {
-				if rest[i] == '/' {
-					caseID = rest[:i]
-					break
-				}
-			}
-			objects[caseID] = append(objects[caseID], key)
-		}
-		if !aws.ToBool(listed.IsTruncated) {
-			break
-		}
-		token = listed.NextContinuationToken
+		key := aws.ToString(object.Key)
+		caseID, _ := caselayout.CaseIDOf(key)
+		objects[caseID] = append(objects[caseID], key)
 	}
 
 	var linked []string
-	if err := db.Model(&database.Patient{}).Where("case_id <> ''").Pluck("case_id", &linked).Error; err != nil {
+	if err := db.Model(&patientfeature.Patient{}).Where("case_id <> ''").Pluck("case_id", &linked).Error; err != nil {
 		return nil, err
 	}
 	inSQL := map[string]bool{}
 	for _, id := range linked {
 		inSQL[id] = true
+	}
+	var rows []exams.Exam
+	if err := db.Select("case_id", "object_key").Where("bucket = ?", store.Bucket).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	hasRow := map[string]bool{}
+	for _, row := range rows {
+		hasRow[row.ObjectKey] = true
 	}
 
 	var findings []Finding
@@ -67,7 +60,7 @@ func Run(ctx context.Context, db *gorm.DB, client fileStorage.Repository, bucket
 
 	existing := map[string]bool{}
 	for caseID, keys := range objects {
-		marker := casesPrefix + caseID + "/paciente_compilado.json"
+		marker := caselayout.MarkerKey(caseID)
 		hasMarker := false
 		for _, key := range keys {
 			existing[key] = true
@@ -80,11 +73,23 @@ func Run(ctx context.Context, db *gorm.DB, client fileStorage.Repository, bucket
 		if !inSQL[caseID] {
 			report("garage-case-without-sql", caseID)
 		}
-		referenced := referencedPaths(ctx, client, bucket, marker)
+		analysis, err := caselayout.LoadMarker(ctx, store, caseID)
+		if fileStorage.IsCorrupt(err) {
+			report("unreadable-marker", caseID)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		referenced := caselayout.ReferencedPaths(analysis)
 		for _, key := range keys {
-			if key != marker && !referenced[key] {
+			switch {
+			case key == marker:
+			case !referenced[key] && !hasRow[key]:
 				base := path.Base(key)
 				report("unreferenced-object", caseID+"\t"+base[:min(len(base), 12)]+"…")
+			case referenced[key] && !hasRow[key]:
+				report("referenced-object-without-exam-row", caseID)
 			}
 		}
 	}
@@ -93,35 +98,10 @@ func Run(ctx context.Context, db *gorm.DB, client fileStorage.Repository, bucket
 			report("sql-case-without-marker", id)
 		}
 	}
-
-	var exams []database.Exam
-	if err := db.Select("case_id", "object_key").Find(&exams).Error; err != nil {
-		return nil, err
-	}
-	for _, exam := range exams {
-		if !existing[exam.ObjectKey] {
-			report("exam-without-object", exam.CaseID)
+	for _, row := range rows {
+		if !existing[row.ObjectKey] {
+			report("exam-without-object", row.CaseID)
 		}
 	}
 	return findings, nil
-}
-
-func referencedPaths(ctx context.Context, client fileStorage.Repository, bucket, marker string) map[string]bool {
-	result := map[string]bool{}
-	object, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(marker)})
-	if err != nil {
-		return result
-	}
-	defer object.Body.Close()
-	var manifest struct {
-		SourceFiles []struct {
-			Path string `json:"path"`
-		} `json:"source_files"`
-	}
-	if json.NewDecoder(object.Body).Decode(&manifest) == nil {
-		for _, source := range manifest.SourceFiles {
-			result[source.Path] = true
-		}
-	}
-	return result
 }

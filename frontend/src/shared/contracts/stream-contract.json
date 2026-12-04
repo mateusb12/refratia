@@ -1,0 +1,29 @@
+{
+  "eventTypes": {
+    "run": "run",
+    "progress": "progress",
+    "taskProgress": "task_progress",
+    "partial": "partial",
+    "fileResult": "file_result",
+    "fields": "fields",
+    "error": "error",
+    "result": "result"
+  },
+  "taskStatuses": [
+    "running",
+    "completed",
+    "failed"
+  ],
+  "fileResultStatuses": [
+    "extracted",
+    "identified",
+    "partial",
+    "failed"
+  ],
+  "checkpointStatuses": [
+    "processed",
+    "saved",
+    "new"
+  ],
+  "checkpointBatchLimit": 100
+}

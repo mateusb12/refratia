@@ -1,19 +1,16 @@
-import { classifyFilename, filenamePrefixByExam } from '../../shared/contracts/filenameClassification'
-import type { Eye } from '../../shared/contracts/patient-analysis'
+import { classifyFilename, examShortLabel, type ExamKey, type Eye } from '../../shared/contracts/examCatalog'
 import { fileIcon } from '../../shared/fileIcon'
-
-interface ExamProtocolChecklistProps {
-  files: File[]
-}
+import { formatFileSize } from '../../shared/format'
+import { examEyes, isExamComplete, OPTIONAL_EXAMS, REQUIRED_EXAMS } from './examProtocol'
 
 interface ParsedExamFile {
-  type: string
+  examType: ExamKey
   eye: Eye
   file: File
 }
 
 interface ExamDefinition {
-  key: string
+  key: ExamKey
   label: string
 }
 
@@ -21,20 +18,9 @@ interface RequiredExamSlot extends ExamDefinition {
   eye: Eye
 }
 
-const requiredExams: ExamDefinition[] = [
-  {
-    key: 'PENTACAM',
-    label: 'Pentacam',
-  },
-  {
-    key: 'EYESUITE',
-    label: 'Biometria óptica — EyeSuite',
-  },
-  {
-    key: 'MICROSCOPIA_ESPECULAR',
-    label: 'Microscopia especular',
-  },
-]
+const examDefinition = (key: ExamKey): ExamDefinition => ({ key, label: examShortLabel(key) })
+
+const requiredExams = REQUIRED_EXAMS.map(examDefinition)
 
 const requiredExamSlots: RequiredExamSlot[] = requiredExams.flatMap((exam) => (
   (['OD', 'OS'] as const).map((eye) => ({ ...exam, eye }))
@@ -42,35 +28,18 @@ const requiredExamSlots: RequiredExamSlot[] = requiredExams.flatMap((exam) => (
 
 function getDisplayedRequiredSlots(parsed: ParsedExamFile[]): RequiredExamSlot[] {
   return requiredExams.flatMap((exam) => {
-    const hasAO = parsed.some((file) => file.type === exam.key && file.eye === 'AO')
+    const hasAO = parsed.some((file) => file.examType === exam.key && file.eye === 'AO')
     return hasAO
       ? [{ ...exam, eye: 'AO' as Eye }]
       : (['OD', 'OS'] as const).map((eye): RequiredExamSlot => ({ ...exam, eye }))
   })
 }
 
-const optionalExams: ExamDefinition[] = [
-  {
-    key: 'RETINA',
-    label: 'Retinografia',
-  },
-]
-
-function parseFilename(
-  name: string,
-): Omit<ParsedExamFile, 'file'> | null {
-  const classification = classifyFilename(name)
-  if (!classification) return null
-
-  return { type: filenamePrefixByExam[classification.examType], eye: classification.eye }
-}
+const optionalExams = OPTIONAL_EXAMS.map(examDefinition)
 
 function fileDetails(file: File) {
   const extension = file.name.split('.').pop()?.toUpperCase() ?? 'ARQUIVO'
-  const size = file.size >= 1024 * 1024
-    ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
-    : `${Math.round(file.size / 1024)} KB`
-  return `${extension} · ${size}`
+  return `${extension} · ${formatFileSize(file.size)}`
 }
 
 function eyeName(eye: Eye) {
@@ -81,13 +50,9 @@ function eyeName(eye: Eye) {
 
 function getExamStatus(
   parsed: ParsedExamFile[],
-  type: string,
+  type: ExamKey,
 ) {
-  const eyes = new Set(
-    parsed
-      .filter((file) => file.type === type)
-      .map((file) => file.eye),
-  )
+  const eyes = examEyes(parsed, type)
 
   const hasAO = eyes.has('AO')
   const hasOD = eyes.has('OD')
@@ -98,9 +63,7 @@ function getExamStatus(
     hasOD ||
     hasOS
 
-  const complete =
-    hasAO ||
-    (hasOD && hasOS)
+  const complete = isExamComplete(parsed, type)
 
   const partial =
     received && !complete
@@ -130,7 +93,7 @@ function getSlotFiles(
   slot: RequiredExamSlot,
 ) {
   return parsed.filter(
-    (file) => file.type === slot.key && (file.eye === slot.eye || file.eye === 'AO'),
+    (file) => file.examType === slot.key && (file.eye === slot.eye || file.eye === 'AO'),
   )
 }
 
@@ -195,7 +158,7 @@ function ExamRow({
     parsed,
     exam.key,
   )
-  const matchingFiles = parsed.filter((file) => file.type === exam.key)
+  const matchingFiles = parsed.filter((file) => file.examType === exam.key)
 
   return (
     <div className="flex min-w-0 items-center gap-3 rounded-xl border border-border bg-surface px-3 py-2.5">
@@ -253,13 +216,11 @@ function ExamRow({
   )
 }
 
-export default function ExamProtocolChecklist({
-  files,
-}: ExamProtocolChecklistProps) {
+export default function ExamProtocolChecklist({ files }: { files: File[] }) {
   const parsed = files
     .map((file) => {
-      const parsedFile = parseFilename(file.name)
-      return parsedFile ? { ...parsedFile, file } : null
+      const classification = classifyFilename(file.name)
+      return classification ? { ...classification, file } : null
     })
     .filter(
       (file): file is ParsedExamFile =>

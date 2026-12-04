@@ -10,8 +10,12 @@ COPY frontend ./frontend
 ARG VITE_API_URL=https://api.refratia.matbessa.com.br
 ENV VITE_API_URL=$VITE_API_URL
 
-ARG VITE_SHOW_DEMO_CASES=true
-ENV VITE_SHOW_DEMO_CASES=$VITE_SHOW_DEMO_CASES
+# Bearer token the UI sends on write requests (delete case/exam, manual upload); it
+# must equal the backend's CASE_DELETE_TOKEN (compose passes the same value to both,
+# default local-dev-delete-only). It ships in the public bundle, so it only keeps
+# casual clients out. Empty: the backend refuses the UI's writes (401).
+ARG VITE_CASE_DELETE_TOKEN=
+ENV VITE_CASE_DELETE_TOKEN=$VITE_CASE_DELETE_TOKEN
 
 RUN npm run build -- --base=/
 

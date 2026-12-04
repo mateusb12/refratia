@@ -5,8 +5,7 @@ package app
 import (
 	"fmt"
 	"net/http"
-	"os"
-	"strings"
+	"slices"
 
 	"gorm.io/gorm"
 
@@ -15,14 +14,28 @@ import (
 	"refratia/backend/src/features/intake/progressTracking"
 	"refratia/backend/src/features/persistence/cases"
 	"refratia/backend/src/features/persistence/exams"
+	"refratia/backend/src/features/persistence/patient"
+	"refratia/backend/src/shared/config"
+	"refratia/backend/src/shared/fileStorage"
+	"refratia/backend/src/shared/httpresponse"
 )
 
+// Migrate creates or updates the tables of every feature.
+func Migrate(db *gorm.DB) error {
+	for _, migrate := range []func(*gorm.DB) error{patient.Migrate, exams.Migrate, progressTracking.Migrate} {
+		if err := migrate(db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Routes returns the full API, wrapped in CORS.
-func Routes(sqlDatabase *gorm.DB) http.Handler {
-	caseHandler := cases.Handler{Database: sqlDatabase}
-	examHandler := exams.Handler{Database: sqlDatabase}
-	intakeHandler := intake.Handler{Database: sqlDatabase}
-	runs := progressTracking.Handler{Database: sqlDatabase}
+func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config) http.Handler {
+	caseHandler := cases.Handler{Database: db, Storage: store, WriteToken: settings.WriteToken}
+	examHandler := exams.Handler{Database: db, Storage: store, WriteToken: settings.WriteToken}
+	intakeHandler := intake.Handler{Database: db, Storage: store, OpenAI: settings.OpenAI, Claude: settings.Claude}
+	runs := progressTracking.Handler{Database: db, Storage: store, AppCommit: settings.AppCommit}
 
 	router := http.NewServeMux()
 	router.HandleFunc("/health", healthHandler)
@@ -32,15 +45,33 @@ func Routes(sqlDatabase *gorm.DB) http.Handler {
 	router.HandleFunc("/api/exams", examHandler.ServeExams)
 	router.HandleFunc("/api/exams/upload-url", examHandler.ServeUploadURL)
 	router.HandleFunc("/api/exams/confirm", examHandler.ServeConfirm)
-	router.HandleFunc("/api/file-checkpoints/check", intake.CheckFileCheckpoints)
-	router.HandleFunc("/api/intakes/analyze", runs.Audit("analyze", intakeHandler.AnalyzeIntake))
-	router.HandleFunc("/api/intakes/engines", intake.ExtractionEnginesHandler)
-	router.HandleFunc("/api/intakes/inspect", runs.Audit("inspect", intake.InspectIntakeHandler))
+	router.HandleFunc("/api/file-checkpoints/check", intakeHandler.CheckFileCheckpoints)
+	router.HandleFunc("/api/intakes/analyze", analyzeRoute(runs, intakeHandler.AnalyzeIntake))
+	router.HandleFunc("/api/intakes/engines", intakeHandler.ExtractionEngines)
+	router.HandleFunc("/api/intakes/inspect", runs.Audit(progressTracking.KindInspect, intake.InspectIntakeHandler))
 	router.HandleFunc("/api/benchmark/extract-fields", benchmark.ExtractFieldsHandler)
-	router.HandleFunc("/api/intakes/confirm", runs.Audit("confirm", intakeHandler.ConfirmIntake))
+	router.HandleFunc("/api/intakes/confirm", runs.Audit(progressTracking.KindConfirm, intakeHandler.ConfirmIntake))
 	router.HandleFunc("/api/intakes/runs/", runs.ServeRun)
-	router.HandleFunc("/api/intakes/", intake.DeleteIntakeHandler)
-	return cors(router)
+	router.HandleFunc("/api/intakes/", intakeHandler.DeleteIntake)
+	return cors(settings.CORSOrigins, router)
+}
+
+// analyzeRoute audits each phase of /api/intakes/analyze under its own kind:
+// only the extraction is a detached, reconnectable "analyze" run.
+func analyzeRoute(runs progressTracking.Handler, analyze http.HandlerFunc) http.HandlerFunc {
+	byPhase := map[string]http.HandlerFunc{
+		"":          runs.Audit(progressTracking.KindAnalyze, analyze),
+		"identity":  runs.Audit(progressTracking.KindIdentity, analyze),
+		"anonymize": runs.Audit(progressTracking.KindAnonymize, analyze),
+	}
+	return func(responseWriter http.ResponseWriter, request *http.Request) {
+		audited, ok := byPhase[request.URL.Query().Get("phase")]
+		if !ok {
+			httpresponse.WriteError(responseWriter, http.StatusBadRequest, "fase inválida")
+			return
+		}
+		audited(responseWriter, request)
+	}
 }
 
 func healthHandler(responseWriter http.ResponseWriter, request *http.Request) {
@@ -52,18 +83,11 @@ func healthHandler(responseWriter http.ResponseWriter, request *http.Request) {
 	fmt.Fprintln(responseWriter, "hello world")
 }
 
-func cors(next http.Handler) http.Handler {
+func cors(origins []string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(responseWriter http.ResponseWriter, request *http.Request) {
-		origin := request.Header.Get("Origin")
-		allowed := os.Getenv("CORS_ORIGINS")
-		if allowed == "" {
-			allowed = "http://localhost:5173,https://mateusb12.github.io"
-		}
-		for _, item := range strings.Split(allowed, ",") {
-			if strings.TrimSpace(item) == origin {
-				responseWriter.Header().Set("Access-Control-Allow-Origin", origin)
-				responseWriter.Header().Set("Vary", "Origin")
-			}
+		if origin := request.Header.Get("Origin"); slices.Contains(origins, origin) {
+			responseWriter.Header().Set("Access-Control-Allow-Origin", origin)
+			responseWriter.Header().Set("Vary", "Origin")
 		}
 		responseWriter.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		responseWriter.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")

@@ -1,239 +1,44 @@
-import { API_URL } from '../../shared/api'
-export type IntakeFileCheckpointStatus =
-  | 'processed'
-  | 'saved'
-  | 'new'
+import { request } from '../../shared/api'
+import type { FileCheckpoint, IntakeClassification } from '../../shared/contracts/intake'
+import { CHECKPOINT_BATCH_LIMIT, CHECKPOINT_STATUSES } from '../../shared/contracts/stream'
 
-export interface IntakeFileCheckpointState {
-  filename: string
+export interface IntakeFile {
+  file: File
   sha256: string
-  status: IntakeFileCheckpointStatus
-  examType?: string
-  eye?: string
-  processedAt?: string
-  extractedFields?: string[]
+  previewUrl: string
 }
 
-interface CheckpointApiFile {
-  filename?: unknown
-  sha256?: unknown
-  status?: unknown
-  examType?: unknown
-  eye?: unknown
-  processedAt?: unknown
-  extractedFields?: unknown
+export async function calculateFileSHA256(file: File) {
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-interface CheckpointApiResponse {
-  processorVersion?: unknown
-  files?: unknown
+const isCheckpointStatus = (value: unknown) => (CHECKPOINT_STATUSES as readonly unknown[]).includes(value)
+
+/** Checkpoint state of each file, keyed by sha256; "processed" applies the analysis' reuse rule, which depends on the classifications. */
+export async function inspectIntakeFileCheckpoints(files: IntakeFile[], classifications: IntakeClassification[], signal?: AbortSignal): Promise<Record<string, FileCheckpoint>> {
+  const batches = []
+  for (let start = 0; start < files.length; start += CHECKPOINT_BATCH_LIMIT) batches.push(files.slice(start, start + CHECKPOINT_BATCH_LIMIT))
+  return Object.assign({}, ...await Promise.all(batches.map((batch) => inspectBatch(batch, classifications, signal))))
 }
 
-export function intakeFileCheckpointKey(
-  file: Pick<
-    File,
-    'name' | 'size' | 'lastModified'
-  >,
-) {
-  return [
-    file.name,
-    file.size,
-    file.lastModified,
-  ].join('::')
-}
+async function inspectBatch(files: IntakeFile[], classifications: IntakeClassification[], signal?: AbortSignal): Promise<Record<string, FileCheckpoint>> {
+  const payload = await request<{ files?: unknown } | null>('/api/file-checkpoints/check', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({ files: files.map(({ file, sha256 }) => ({ filename: file.name, sha256 })), classifications }),
+  }, 'Não foi possível consultar os arquivos já processados')
 
-function isCheckpointStatus(
-  value: unknown,
-): value is IntakeFileCheckpointStatus {
-  return (
-    value === 'processed' ||
-    value === 'saved' ||
-    value === 'new'
-  )
-}
+  if (!payload || !Array.isArray(payload.files)) throw new Error('A consulta de checkpoints não retornou files[].')
+  if (payload.files.length !== files.length) throw new Error('A consulta de checkpoints retornou uma quantidade inesperada de arquivos.')
 
-export async function calculateFileSHA256(
-  file: File,
-) {
-  const bytes =
-    await file.arrayBuffer()
-
-  const digest =
-    await crypto.subtle.digest(
-      'SHA-256',
-      bytes,
-    )
-
-  return Array.from(
-    new Uint8Array(digest),
-  )
-    .map((byte) =>
-      byte
-        .toString(16)
-        .padStart(2, '0'),
-    )
-    .join('')
-}
-
-export async function inspectIntakeFileCheckpoints(
-  files: File[],
-  signal?: AbortSignal,
-): Promise<
-  Record<
-    string,
-    IntakeFileCheckpointState
-  >
-> {
-  const hashedFiles: Array<{
-    file: File
-    sha256: string
-  }> = []
-
-  // Sequencial de propósito:
-  // evita manter vários ArrayBuffers grandes
-  // simultaneamente em memória.
-  for (const file of files) {
-    if (signal?.aborted) {
-      throw new DOMException(
-        'Checkpoint inspection aborted',
-        'AbortError',
-      )
+  const results = payload.files as Array<Partial<FileCheckpoint> | undefined>
+  return Object.fromEntries(files.map(({ file, sha256 }, index) => {
+    const result = results[index]
+    if (!result || result.sha256 !== sha256 || !isCheckpointStatus(result.status)) {
+      throw new Error(`O backend retornou um checkpoint inconsistente para ${file.name}.`)
     }
-
-    const sha256 =
-      await calculateFileSHA256(file)
-
-    hashedFiles.push({
-      file,
-      sha256,
-    })
-  }
-
-  const response =
-    await fetch(
-      `${API_URL}/api/file-checkpoints/check`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type':
-            'application/json',
-        },
-        signal,
-        body: JSON.stringify({
-          files: hashedFiles.map(
-            ({ file, sha256 }) => ({
-              filename: file.name,
-              sha256,
-            }),
-          ),
-        }),
-      },
-    )
-
-  const responseText =
-    await response.text()
-
-  let payload:
-    | CheckpointApiResponse
-    | undefined
-
-  try {
-    payload =
-      responseText
-        ? JSON.parse(responseText)
-        : undefined
-  } catch {
-    throw new Error(
-      `A consulta de checkpoints retornou uma resposta inválida (HTTP ${response.status}).`,
-    )
-  }
-
-  if (!response.ok) {
-    const errorMessage =
-      payload &&
-      typeof payload === 'object' &&
-      'error' in payload &&
-      typeof payload.error === 'string'
-        ? payload.error
-        : `Não foi possível consultar os arquivos já processados (HTTP ${response.status}).`
-
-    throw new Error(errorMessage)
-  }
-
-  if (
-    !payload ||
-    !Array.isArray(payload.files)
-  ) {
-    throw new Error(
-      'A consulta de checkpoints não retornou files[].',
-    )
-  }
-
-  if (
-    payload.files.length !==
-    hashedFiles.length
-  ) {
-    throw new Error(
-      'A consulta de checkpoints retornou uma quantidade inesperada de arquivos.',
-    )
-  }
-
-  const responseFiles =
-    payload.files as CheckpointApiFile[]
-
-  const states: Record<
-    string,
-    IntakeFileCheckpointState
-  > = {}
-
-  hashedFiles.forEach(
-    ({ file, sha256 }, index) => {
-      const result =
-        responseFiles[index]
-
-      if (
-        !result ||
-        result.sha256 !== sha256 ||
-        !isCheckpointStatus(
-          result.status,
-        )
-      ) {
-        throw new Error(
-          `O backend retornou um checkpoint inconsistente para ${file.name}.`,
-        )
-      }
-
-      states[
-        intakeFileCheckpointKey(file)
-      ] = {
-        filename: file.name,
-        sha256,
-        status: result.status,
-        examType:
-          typeof result.examType ===
-          'string'
-            ? result.examType
-            : undefined,
-        eye:
-          typeof result.eye ===
-          'string'
-            ? result.eye
-            : undefined,
-        processedAt:
-          typeof result.processedAt ===
-          'string'
-            ? result.processedAt
-            : undefined,
-        extractedFields:
-          Array.isArray(result.extractedFields)
-            ? result.extractedFields.filter(
-                (field): field is string =>
-                  typeof field === 'string',
-              )
-            : undefined,
-      }
-    },
-  )
-
-  return states
+    return [sha256, { ...result, filename: file.name } as FileCheckpoint]
+  }))
 }

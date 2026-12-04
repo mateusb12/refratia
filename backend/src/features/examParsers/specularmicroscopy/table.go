@@ -13,7 +13,7 @@ import (
 type tableRow struct {
 	key   string // app field name
 	label *regexp.Regexp
-	min   float64 // plausible range from _field_spec.json
+	min   float64 // plausible range from field_spec.json
 	max   float64
 }
 

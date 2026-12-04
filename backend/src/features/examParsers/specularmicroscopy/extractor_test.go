@@ -2,25 +2,25 @@ package specularmicroscopy
 
 import (
 	"context"
-	"os"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 func TestExtractCresoAversaFixture(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	data, err := os.ReadFile("../../../../../frontend/data/creso-aversa/MICROSCOPIA ESPECULAR.jpeg")
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := testcorpus.Read(t, "creso-aversa/MICROSCOPIA ESPECULAR.jpeg")
 
 	result, err := Extract(context.Background(), data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Evidence) != 2 {
-		t.Fatalf("expected both eyes, got %d evidence items", len(result.Evidence))
+	// Printed densities (benchmark/groundtruth/creso-aversa.json).
+	eyes, _ := result.Exam["eyes"].(map[string]any)
+	for eye, want := range map[string]float64{"OD": 2868, "OS": 2779} {
+		payload, _ := eyes[eye].(map[string]any)
+		if got := payload["cell_density_cells_per_mm2"]; got != want {
+			t.Errorf("%s density = %#v, want %v", eye, got, want)
+		}
 	}
 }
 
@@ -64,7 +64,7 @@ func TestParseOCRPanelsUnknownLateralityIsNotInvented(t *testing.T) {
 func TestParseCellDensityAcceptsC0FromRealOCR(
 	t *testing.T,
 ) {
-	value, _, ok := parseCellDensity(
+	value, _, _, ok := parseCellDensityDetailed(
 		"Cell Density (C0) 2403",
 	)
 
@@ -80,7 +80,7 @@ func TestParseCellDensityAcceptsC0FromRealOCR(
 func TestParseCellDensityAcceptsValueOnFollowingLine(
 	t *testing.T,
 ) {
-	value, _, ok := parseCellDensity(
+	value, _, _, ok := parseCellDensityDetailed(
 		"Cell Density (CO)\ncells/mm? 2184",
 	)
 
@@ -96,7 +96,7 @@ func TestParseCellDensityAcceptsValueOnFollowingLine(
 func TestParseCellDensityDoesNotConfuseNumberOfCells(
 	t *testing.T,
 ) {
-	if value, _, ok := parseCellDensity(
+	if value, _, _, ok := parseCellDensityDetailed(
 		"Number of Cells (NUM) cells 2403",
 	); ok {
 		t.Fatalf(
@@ -145,8 +145,8 @@ func TestLooksLikeSpecularMicroscopyTextRejectsCellDensityWithoutValue(
 func TestParseCellDensityAcceptsRealNIDEKDistortion(
 	t *testing.T,
 ) {
-	value, contextText, ok :=
-		parseCellDensity(
+	value, contextText, _, ok :=
+		parseCellDensityDetailed(
 			"cece cell Dersiy (0) icells/m?| 3366 |",
 		)
 
@@ -168,32 +168,18 @@ func TestParseCellDensityAcceptsDockerTesseractDistortion(t *testing.T) {
 		{"| ectee [Cllbemsity (0) cel [s/m? 2868", 2868},
 		{"ecoge |Cllbemsity (0] cel [s/m? 2779", 2779},
 	} {
-		value, _, ok := parseCellDensity(input.text)
+		value, _, _, ok := parseCellDensityDetailed(input.text)
 		if !ok || value != input.value {
 			t.Fatalf("expected %v from Docker OCR distortion; value=%v ok=%v", input.value, value, ok)
 		}
 	}
 }
 
-func TestParseCellDensitySemanticFallbackStillRejectsNumberOfCells(
-	t *testing.T,
-) {
-	if value, _, ok :=
-		parseCellDensity(
-			"Number of Cells (NUM) cells 3312",
-		); ok {
-		t.Fatalf(
-			"Number of Cells não pode virar densidade: %v",
-			value,
-		)
-	}
-}
-
 func TestParseCellDensitySemanticFallbackRejectsUnrelatedCellNumber(
 	t *testing.T,
 ) {
-	if value, _, ok :=
-		parseCellDensity(
+	if value, _, _, ok :=
+		parseCellDensityDetailed(
 			"Hexagonal Cells (HEX) % 65",
 		); ok {
 		t.Fatalf(

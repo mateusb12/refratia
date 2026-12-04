@@ -173,16 +173,3 @@ func TestClassifySourceFilesFromExamsPreservesExistingMetadata(
 		)
 	}
 }
-
-func TestSourceFilenameMatchesConfirmedPrefix(
-	testingContext *testing.T,
-) {
-	if !sourceFilenameMatches(
-		"cases/case-x/714e3cca-EYESUITE__AO__JOAO.pdf",
-		"EYESUITE__AO__JOAO.pdf",
-	) {
-		testingContext.Fatal(
-			"confirmed storage prefix should match original source filename",
-		)
-	}
-}

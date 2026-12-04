@@ -41,6 +41,16 @@ func findDecodedPageImage(ctx context.Context, pageData []byte) image.Image {
 }
 
 func cropPentacamFixedRegionToPNG(ctx context.Context, data []byte, ocrRegion pentacamOCRRegion) ([]byte, error) {
+	img, r, err := pentacamRegion(ctx, data, ocrRegion)
+	if err != nil {
+		return nil, err
+	}
+	return encodeRegionPNG(img, r)
+}
+
+// pentacamRegion resolves ocrRegion (A4 coordinates at 300 dpi) on the page
+// render, scaled to the render's actual size.
+func pentacamRegion(ctx context.Context, data []byte, ocrRegion pentacamOCRRegion) (image.Image, image.Rectangle, error) {
 	span := profiling.Start(context.Background(), "preprocess.pentacam_region") // ctx-less: the summary attributes it by time
 	defer span.End(nil)
 	img := findDecodedPageImage(ctx, data)
@@ -48,7 +58,7 @@ func cropPentacamFixedRegionToPNG(ctx context.Context, data []byte, ocrRegion pe
 	if img == nil {
 		var err error
 		if img, _, err = image.Decode(bytes.NewReader(data)); err != nil {
-			return nil, err
+			return nil, image.Rectangle{}, err
 		}
 	}
 
@@ -64,9 +74,12 @@ func cropPentacamFixedRegionToPNG(ctx context.Context, data []byte, ocrRegion pe
 	).Intersect(b)
 
 	if r.Empty() {
-		return nil, fmt.Errorf("ocrRegion vazio")
+		return nil, image.Rectangle{}, fmt.Errorf("ocrRegion vazio")
 	}
+	return img, r, nil
+}
 
+func encodeRegionPNG(img image.Image, r image.Rectangle) ([]byte, error) {
 	dst := image.NewRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
 	draw.Draw(dst, dst.Bounds(), img, r.Min, draw.Src)
 
@@ -77,14 +90,6 @@ func cropPentacamFixedRegionToPNG(ctx context.Context, data []byte, ocrRegion pe
 	return buf.Bytes(), nil
 }
 
-func runTesseractTextPSM(executionContext context.Context, pngData []byte, psm int) (string, error) {
-	text, recognizeError := ocr.Recognize(executionContext, pngData, psm, "", false)
-	if recognizeError != nil {
-		return "", fmt.Errorf("tesseract OCR region: %w", recognizeError)
-	}
-	return strings.TrimSpace(text), nil
-}
-
 func extractOCRTextsFromRegion(ctx context.Context, page []byte, ocrRegion pentacamOCRRegion) ([]string, error) {
 	image, err := cropPentacamFixedRegionToPNG(ctx, page, ocrRegion)
 	if err != nil {
@@ -92,15 +97,22 @@ func extractOCRTextsFromRegion(ctx context.Context, page []byte, ocrRegion penta
 	}
 
 	result := make([]string, 0, 3)
+	var failure error
 	for _, psm := range []int{6, 11, 12} {
-		text, err := runTesseractTextPSM(ctx, image, psm)
-		if err == nil && strings.TrimSpace(text) != "" {
+		text, err := ocr.Recognize(ctx, image, psm, "", false)
+		if err != nil {
+			failure = fmt.Errorf("tesseract OCR region (psm %d): %w", psm, err)
+			continue
+		}
+		if text = strings.TrimSpace(text); text != "" {
 			result = append(result, text)
 		}
 	}
-
-	if len(result) == 0 {
-		return nil, fmt.Errorf("OCR focado vazio")
+	// A region that read nothing because tesseract failed (e.g. a timeout
+	// under load) is an error, not an empty region; one mode failing while
+	// another read text is not.
+	if len(result) == 0 && failure != nil {
+		return nil, failure
 	}
 	return result, nil
 }

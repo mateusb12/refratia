@@ -14,18 +14,19 @@ import (
 
 	"refratia/backend/src/features/fileIdentification/extractionfields"
 	"refratia/backend/src/shared/document"
+	"refratia/backend/src/shared/examtype"
 	"refratia/backend/src/shared/ocr"
 	"refratia/backend/src/shared/parallelwork"
 )
 
-const examKey = "pentacam_corneal_tomography"
+const examKey = examtype.Pentacam
 
 // anchorField locates one printed value through the text of its label, not
 // through pixel coordinates: the value cell is the box to the right of the
 // label on the same row band, wherever the template places it.
 type anchorField struct {
 	Key     string         // key in the extractor's value map
-	Spec    string         // field name in _field_spec.json (printed format, range)
+	Spec    string         // field name in field_spec.json (printed format, range)
 	Screens []Screen       // screens tried in order (first that yields a value)
 	Label   *regexp.Regexp // matched against the normalised label words
 	// (IVA's label is often garbled by the OCR; it is the nearest short word
@@ -46,6 +47,11 @@ type anchorField struct {
 	Second bool
 	// Wide: the value box is far from its label (a gap of ~12 label heights).
 	Wide bool
+	// Rule, when set, is the field_spec entry whose printed format/range the
+	// field borrows because it has no entry of its own. Spec still names the
+	// field's hints: two fields must never report under one Spec, since hints
+	// are merged by Spec and the survivor would then depend on order.
+	Rule string
 }
 
 func lbl(pattern string) *regexp.Regexp { return regexp.MustCompile(`^(?:` + pattern + `)$`) }
@@ -80,7 +86,7 @@ var anchorFields = []anchorField{
 	// printed on the line under each label.
 	{Key: "z31_5mm_um", Spec: "coma_z31_5mm_um", Screens: []Screen{ScreenRings}, Label: lbl(`(?:z31 )?coma\w?`), ValueBelow: true, Rank: 1},
 	{Key: "z31_5mm_axis_deg", Spec: "coma_z31_5mm_axis_deg", Screens: []Screen{ScreenRings}, Label: lbl(`(?:z31 )?coma\w?`), ValueBelow: true, Rank: 1, Second: true},
-	{Key: "z31_6mm_axis_deg", Spec: "coma_z31_5mm_axis_deg", Screens: []Screen{ScreenRings}, Label: lbl(`(?:z31 )?coma\w?`), ValueBelow: true, Rank: 2, Second: true},
+	{Key: "z31_6mm_axis_deg", Spec: "coma_z31_6mm_axis_deg", Rule: "coma_z31_5mm_axis_deg", Screens: []Screen{ScreenRings}, Label: lbl(`(?:z31 )?coma\w?`), ValueBelow: true, Rank: 2, Second: true},
 	{Key: "z31_6mm_um", Spec: "coma_z31_6mm_um", Screens: []Screen{ScreenRings}, Label: lbl(`(?:z31 )?coma\w?`), ValueBelow: true, Rank: 2},
 
 	// Cataract Pre-OP screen.
@@ -174,27 +180,17 @@ type screenWords struct {
 	spans []labelSpan
 }
 
-// readAnchored reads every anchorField whose screen is present. pageImages maps
-// 1-based page -> decoded 450-dpi render; pageOf maps screen -> page.
+// readAnchored reads every anchorField whose screen is present.
+// pageImages maps 1-based page -> decoded 450-dpi render; pageOf maps screen
+// -> page. When nat is not nil (image-only PDF) it adds the native-glyph pass:
+// templates harvested from Tesseract-accepted cells fill cells Tesseract could
+// not read and veto accepted values that the pixel font contradicts.
 func readAnchored(
 	ctx context.Context,
 	pageOf map[Screen]int,
 	pageImages map[int]image.Image,
-) (map[string]anchoredValue, []FieldHint) {
-	out, conflicts, _ := readAnchoredNative(ctx, pageOf, pageImages, nil)
-	return out, conflicts
-}
-
-// readAnchoredNative is readAnchored plus, when nat is not nil (image-only
-// PDF), the native-glyph pass: templates harvested from Tesseract-accepted
-// cells fill cells Tesseract could not read and veto accepted values that the
-// pixel font contradicts. nat == nil behaves exactly like readAnchored.
-func readAnchoredNative(
-	ctx context.Context,
-	pageOf map[Screen]int,
-	pageImages map[int]image.Image,
 	nat *nativeCtx,
-) (map[string]anchoredValue, []FieldHint, map[string]vetoInfo) {
+) (map[string]anchoredValue, []FieldHint, map[string]vetoInfo, error) {
 	cache := map[Screen]*screenWords{}
 	load := func(screen Screen) *screenWords {
 		pageWords := &screenWords{}
@@ -222,9 +218,12 @@ func readAnchoredNative(
 			}
 		}
 	}
-	loaded, _ := parallelwork.Map(ctx, screensNeeded, readerConcurrency, func(_ context.Context, screen Screen) (*screenWords, error) {
+	loaded, err := parallelwork.Map(ctx, screensNeeded, readerConcurrency, func(_ context.Context, screen Screen) (*screenWords, error) {
 		return load(screen), nil
 	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	for i, screen := range screensNeeded {
 		cache[screen] = loaded[i]
 	}
@@ -243,7 +242,11 @@ func readAnchoredNative(
 	var jobs []job
 	located := map[string]labelSpan{} // Key -> label span, for ColumnOf
 	for _, field := range anchorFields {
-		rule, ok := extractionfields.RuleFor(examKey, field.Spec)
+		ruleSpec := field.Spec
+		if field.Rule != "" {
+			ruleSpec = field.Rule
+		}
+		rule, ok := extractionfields.RuleFor(examKey, ruleSpec)
 		if !ok {
 			continue
 		}
@@ -268,8 +271,8 @@ func readAnchoredNative(
 		rect    image.Rectangle // the 450-dpi value cell that was read
 		veto    vetoInfo        // the two disagreeing readings, when vetoed
 	}
-	runJobs := func(batch []job) []result {
-		res, _ := parallelwork.Map(ctx, batch, readerConcurrency, func(c context.Context, j job) (result, error) {
+	runJobs := func(batch []job) ([]result, error) {
+		return parallelwork.Map(ctx, batch, readerConcurrency, func(c context.Context, j job) (result, error) {
 			page := pageOf[j.screen]
 			img := pageImages[page]
 			span := j.span
@@ -296,7 +299,6 @@ func readAnchoredNative(
 				Strategy: "label_anchor", BBox: to300dpi(rect, img.Bounds()), Votes: votes, Candidates: candidates,
 			}}, true, false, false, allVotes, rect, vetoInfo{}}, nil
 		})
-		return res
 	}
 
 	// The first screen of a field is read first. The later screens repeat the
@@ -312,10 +314,9 @@ func readAnchoredNative(
 		}
 	}
 	bank := &glyphBank{}
-	debug := os.Getenv("REFRATIA_OCR_DEBUG") == "1"
-	nativePass := func(batch []job, res []result) {
+	nativePass := func(batch []job, res []result) error {
 		if nat == nil {
-			return
+			return nil
 		}
 		type segmented struct {
 			glyphs []glyph
@@ -325,7 +326,7 @@ func readAnchoredNative(
 		for i := range idx {
 			idx[i] = i
 		}
-		segs, _ := parallelwork.Map(ctx, idx, readerConcurrency, func(_ context.Context, i int) (segmented, error) {
+		segs, err := parallelwork.Map(ctx, idx, readerConcurrency, func(_ context.Context, i int) (segmented, error) {
 			j, r := batch[i], res[i]
 			page := pageOf[j.screen]
 			if r.rect.Empty() {
@@ -340,6 +341,9 @@ func readAnchoredNative(
 			}
 			return segmented{segmentNumber(native, nr), true}, nil
 		})
+		if err != nil {
+			return err
+		}
 		cells := make([]nativeCell, len(batch))
 		for i, j := range batch {
 			cells[i] = nativeCell{id: j.field.Key + "|" + string(j.screen), rule: j.rule, ok: res[i].ok,
@@ -358,13 +362,19 @@ func readAnchoredNative(
 					Strategy: "native_glyph", BBox: to300dpi(r.rect, pageImages[page].Bounds()), Candidates: len(r.votes),
 				}}, true, false, false, r.votes, r.rect, vetoInfo{}}
 			}
-			if debug {
+			if ocr.Debug() {
 				fmt.Fprintf(os.Stderr, "pentacam native %s screen=%s %s\n", j.field.Key, j.screen, d.outcome)
 			}
 		}
+		return nil
 	}
-	results := runJobs(primary)
-	nativePass(primary, results)
+	results, err := runJobs(primary)
+	if err == nil {
+		err = nativePass(primary, results)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	have := map[string]bool{}
 	for i, j := range primary {
 		if results[i].ok || results[i].suspect {
@@ -377,8 +387,13 @@ func readAnchoredNative(
 			pending = append(pending, j)
 		}
 	}
-	pendingResults := runJobs(pending)
-	nativePass(pending, pendingResults)
+	pendingResults, err := runJobs(pending)
+	if err == nil {
+		err = nativePass(pending, pendingResults)
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	results = append(results, pendingResults...)
 	jobs = append(primary, pending...)
 
@@ -489,7 +504,7 @@ func readAnchoredNative(
 		case allEqual(rs):
 			out[key] = rs[0]
 		default:
-			if os.Getenv("REFRATIA_OCR_DEBUG") == "1" {
+			if ocr.Debug() {
 				for _, r := range rs {
 					fmt.Fprintf(os.Stderr, "pentacam conflict %s screen=%s value=%v votes=%d candidates=%d\n", key, r.Hint.Screen, r.Value, r.Hint.Votes, r.Hint.Candidates)
 				}
@@ -509,7 +524,7 @@ func readAnchoredNative(
 	if tkc, hint, ok := readTKC(ctx, pageOf, pageImages, cache); ok {
 		out["tkc"] = anchoredValue{Hint: hint, Text: tkc}
 	}
-	return out, conflicts, vetoedBy
+	return out, conflicts, vetoedBy, nil
 }
 
 // The "QI:" label itself is routinely garbled; the quality cell is the box to the
@@ -723,6 +738,13 @@ func resolvedStrategy(resolved float64, v vetoInfo) (string, bool) {
 	return "label_anchor+consistency+native", true
 }
 
+// anchorCellVariants: scale and threshold are varied on purpose, since
+// pixel-font digits such as 3/9 flip with the geometry and a value is only
+// accepted when the reads agree across those variations. Without the
+// whitelist a unit glued to the cell ("D", "mm") stays letters and is dropped
+// by normalizePrinted instead of becoming "0".
+var anchorCellVariants = cellVariants([]int{2, 3, 4}, []ocr.Variant{{PSM: 7}, {PSM: 7, Whitelist: "0123456789.,+-"}, {PSM: 13, Whitelist: "0123456789.,+-"}})
+
 // suspectCell is returned as the vote count of a cell that was deliberately not
 // read because its OCR word shows a probable lost glyph.
 const suspectCell = -1
@@ -904,60 +926,28 @@ func readValueBox(
 	}
 
 	votes := map[float64]int{}
-	// Votes per binarization family (grey vs fixed threshold), to tell a
-	// glyph distorted by one preprocessing from a value the cell really shows.
-	var family [2]map[float64]int
-	family[0], family[1] = map[float64]int{}, map[float64]int{}
+	greyVotes := map[float64]int{} // reads of the auto-contrast (unthresholded) variants, for the debug line
 	if tokenValue != nil {
 		votes[*tokenValue]++
 	}
-	for _, variant := range variants {
-		if variant.Empty() {
+	for _, box := range variants {
+		if box.Empty() {
 			continue
 		}
 		for _, luma := range []bool{false, true} {
 			if luma && len(votes) > 0 {
 				break // luminance is only a fallback when darkest-channel reads gave nothing
 			}
-			cell := frameWithMargin(darkOnLight(ocr.PrepareGrayMode(img, variant, 1, 0, luma)), 10)
-			cellPNG, err := ocr.EncodePNG(cell)
-			if err != nil {
-				continue
-			}
-			// Scale and threshold are varied on purpose: pixel-font digits such as
-			// 3/9 flip with the geometry, and a value is only accepted when the
-			// reads agree across those variations.
-			for _, scale := range []int{2, 3, 4} {
-				for _, threshold := range []uint8{0, 150} {
-					var encoded []byte
-					if threshold == 0 {
-						gray := ocr.PrepareGray(cell, cell.Bounds(), scale, 0)
-						ocr.AutoContrast(gray)
-						encoded, err = ocr.EncodePNG(gray)
-					} else {
-						encoded, err = pentacamBinaryUpscale(cellPNG, scale, threshold)
-					}
-					if err != nil {
-						continue
-					}
-					// Without the whitelist a unit glued to the cell ("D", "mm")
-					// stays letters and is dropped by normalizePrinted instead
-					// of becoming "0".
-					for _, mode := range []struct {
-						psm       int
-						whitelist string
-					}{{7, ""}, {7, "0123456789.,+-"}, {13, "0123456789.,+-"}} {
-						text, err := ocr.RunTesseractText(ctx, encoded, mode.psm, mode.whitelist)
-						if err != nil {
-							continue
-						}
-						if v, ok := normalizePrinted(text, rule); ok {
-							votes[v]++
-							family[min(int(threshold), 1)][v]++
-						}
+			cell := ocr.FrameWithMargin(ocr.DarkOnLight(ocr.PrepareGrayMode(img, box, 1, 0, luma)), 10)
+			ocr.ReadVariants(ctx, cell, cell.Bounds(), anchorCellVariants, func(variant ocr.Variant, text string) bool {
+				if v, ok := normalizePrinted(text, rule); ok {
+					votes[v]++
+					if variant.Threshold == 0 {
+						greyVotes[v]++
 					}
 				}
-			}
+				return true
+			})
 		}
 	}
 
@@ -977,9 +967,9 @@ func readValueBox(
 	for _, n := range votes {
 		total += n
 	}
-	if os.Getenv("REFRATIA_OCR_DEBUG") == "1" {
+	if ocr.Debug() {
 		// Clinical readings only (never identity fields).
-		fmt.Fprintf(os.Stderr, "pentacam anchor %q votes=%v grey=%v\n", label.text, votes, family[0])
+		fmt.Fprintf(os.Stderr, "pentacam anchor %q votes=%v grey=%v\n", label.text, votes, greyVotes)
 	}
 	// A competing reading (3 vs 9 in a pixel font) must not be outvoted by a
 	// small margin: with rivals the winner needs 80% of the valid reads.
@@ -1094,62 +1084,6 @@ func trimWordBox(w ocr.Word) [2][2]int {
 		{at(float64(start) * 0.9), at(float64(end) + 0.5)},
 		{w.Left - w.Height/4, w.Left + w.Width + w.Height/8},
 	}
-}
-
-// darkOnLight inverts a cell whose background is darker than its text (white
-// digits on a red out-of-norm box) so every cell is dark digits on light.
-func darkOnLight(g *image.Gray) *image.Gray {
-	dark := 0
-	for _, v := range g.Pix {
-		if v < 128 {
-			dark++
-		}
-	}
-	if dark*2 <= len(g.Pix) {
-		return g
-	}
-	out := image.NewGray(g.Bounds())
-	for i, v := range g.Pix {
-		out.Pix[i] = 255 - v
-	}
-	return trimDarkEdges(out)
-}
-
-// trimDarkEdges drops outer columns/rows that are mostly black: after the
-// inversion of a coloured cell these are the page area around the cell, which
-// the OCR would otherwise read as a glyph.
-func trimDarkEdges(g *image.Gray) *image.Gray {
-	b := g.Bounds()
-	colMean := func(x int) int {
-		sum := 0
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			sum += int(g.GrayAt(x, y).Y)
-		}
-		return sum / b.Dy()
-	}
-	left, right := b.Min.X, b.Max.X
-	for left < right-4 && colMean(left) < 80 {
-		left++
-	}
-	for right > left+4 && colMean(right-1) < 80 {
-		right--
-	}
-	return g.SubImage(image.Rect(left, b.Min.Y, right, b.Max.Y)).(*image.Gray)
-}
-
-// frameWithMargin returns g on a white canvas with margin pixels around it.
-func frameWithMargin(g *image.Gray, margin int) *image.Gray {
-	b := g.Bounds()
-	out := image.NewGray(image.Rect(0, 0, b.Dx()+2*margin, b.Dy()+2*margin))
-	for i := range out.Pix {
-		out.Pix[i] = 255
-	}
-	for y := 0; y < b.Dy(); y++ {
-		for x := 0; x < b.Dx(); x++ {
-			out.SetGray(x+margin, y+margin, g.GrayAt(b.Min.X+x, b.Min.Y+y))
-		}
-	}
-	return out
 }
 
 func abs(v int) int {

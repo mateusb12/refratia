@@ -16,10 +16,7 @@ var decimalPattern = regexp.MustCompile(`[+-]?\d+[,.]\d+`)
 
 func parseEyeSuiteTSV(tsv string) (map[string]any, error) {
 	defer profiling.Start(context.Background(), "parse.eyesuite.parseEyeSuiteTSV").End(nil) // ctx-less: attributed by time
-	words, pageWidth, err := ocr.ParseTSVWords(tsv)
-	if err != nil {
-		return nil, err
-	}
+	words, pageWidth := ocr.ParseTSVWords(tsv)
 	if len(words) == 0 {
 		return nil, errors.New("EyeSuite OCR vazio")
 	}
@@ -99,7 +96,7 @@ func parseEyeSuiteEye(words []ocr.Word) (map[string]any, error) {
 		// "LS900 04/11/2026 1 Anterior Cornea": the device's own measurement
 		// date heads each eye's biometry block. EyeSuite prints DD/MM/YYYY.
 		if m := measurementDatePattern.FindStringSubmatch(text); m != nil && measurementDate == "" {
-			measurementDate = examdate.FromOCR(m[1])
+			measurementDate, _ = examdate.Parse(m[1], examdate.Infer)
 		}
 		if status := lensStatusPattern.FindString(text); status != "" && lensStatus == "" {
 			lensStatus = strings.ToUpper(status[:1]) + strings.ToLower(status[1:])
@@ -264,10 +261,7 @@ var (
 )
 
 func parseEyeSuiteIdentityTSV(tsv string) (Identity, error) {
-	words, _, err := ocr.ParseTSVWords(tsv)
-	if err != nil {
-		return Identity{}, err
-	}
+	words, _ := ocr.ParseTSVWords(tsv)
 	return parseEyeSuiteIdentityWords(words)
 }
 
@@ -357,8 +351,8 @@ func parseEyeSuiteIdentityWords(words []ocr.Word) (Identity, error) {
 	// valid identity evidence (the declared DMY order does not depend on it).
 	timestamp := ""
 	if examDate != "" && examTime != "" {
-		timestamp = examdate.FromOCR(examDate + " " + examTime)
-		if timestamp == "" {
+		var ok bool
+		if timestamp, ok = examdate.Parse(examDate+" "+examTime, examdate.Infer); !ok {
 			timestamp = examDate + " " + examTime
 		}
 	}

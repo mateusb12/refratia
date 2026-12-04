@@ -1,8 +1,10 @@
 import clsx from 'clsx'
 import { assessExamContract } from '../../shared/contracts/exam-contracts'
-import { examLabels, type IntakeAnalysis, type IntakePreview } from '../../shared/contracts/patient-analysis'
-import { formatBirthDate } from '../../shared/date'
+import { examLabel, examShortLabel } from '../../shared/contracts/examCatalog'
+import type { IntakeAnalysis, IntakePreview } from '../../shared/contracts/patient-analysis'
+import { formatDateLong } from '../../shared/date'
 import { fileIcon } from '../../shared/fileIcon'
+import { formatFileSize, formatNumber } from '../../shared/format'
 import { StatusBadge } from '../../shared/ui'
 
 function formatContractValue(value: unknown) {
@@ -26,7 +28,7 @@ export function IntakeAnalysisSummary({ analysis, showOverview = true, showFallb
           <span className="text-xs font-bold uppercase tracking-[0.12em] text-text-muted">Paciente</span>
           <strong className="mt-2 block text-base">{analysis.patient?.full_name || 'Não identificado'}</strong>
           <span className="mt-1 block text-sm text-text-secondary">
-            Nascimento: {formatBirthDate(analysis.patient?.birth_date)}
+            Nascimento: {formatDateLong(analysis.patient?.birth_date)}
           </span>
         </div>
         <div className="rounded-xl border border-border bg-surface p-4">
@@ -41,7 +43,7 @@ export function IntakeAnalysisSummary({ analysis, showOverview = true, showFallb
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           {exams.length > 0 ? exams.map(([key, exam]) => (
             <div className="rounded-lg border border-border bg-surface-muted p-3" key={key}>
-              <strong className="block text-sm">{examLabels[key] ?? key.replaceAll('_', ' ')}</strong>
+              <strong className="block text-sm">{examLabel(key)}</strong>
               {exam?.eyes && (
                 <div className="mt-2 flex flex-wrap gap-2">
                   {Object.keys(exam.eyes).map((eye) => <StatusBadge key={eye} tone="neutral">{eye}</StatusBadge>)}
@@ -58,14 +60,13 @@ export function IntakeAnalysisSummary({ analysis, showOverview = true, showFallb
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           {sourceFiles.map((source, index) => {
             const fileName = String(source.path ?? source.filename ?? `Arquivo ${index + 1}`)
-            const pages = Array.isArray(source.pages) ? source.pages.length : null
             return (
               <div className="flex min-w-0 items-center gap-3 rounded-lg border border-border bg-surface-muted p-3" key={`${fileName}-${index}`}>
                 <img alt="" className="h-10 w-10 flex-none object-contain" src={fileIcon(fileName)} />
                 <div className="min-w-0">
                   <strong className="block truncate text-sm" title={fileName}>{fileName}</strong>
                   <span className="text-xs text-text-secondary">
-                    {[source.exam, source.eye, pages ? `${pages} páginas` : null].filter(Boolean).join(' · ') || 'Arquivo processado'}
+                    {[source.exam, source.eye].filter(Boolean).join(' · ') || 'Arquivo processado'}
                   </span>
                 </div>
               </div>
@@ -153,7 +154,7 @@ export function IntakeDocumentsDebug({ preview, localPreviews }: { preview: Inta
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         {preview.files.map((file, index) => {
           const source = sources[index] as Record<string, unknown> | undefined
-          const previewUrl = file.signed_url ?? localPreviews?.[file.filename]
+          const previewUrl = file.signed_url ?? localPreviews?.[file.sha256]
           const isPdf = file.contentType === 'application/pdf' || file.filename.toLowerCase().endsWith('.pdf')
           const isImage = file.contentType.startsWith('image/')
           const fields = extractedPreviewFields(source)
@@ -176,7 +177,7 @@ export function IntakeDocumentsDebug({ preview, localPreviews }: { preview: Inta
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <strong className="block truncate text-sm" title={file.filename}>{file.filename}</strong>
-                    <span className="mt-1 block text-xs text-text-muted">{(file.size / 1024 / 1024).toFixed(2)} MB · {contractAssessment?.contract.label ?? (source?.exam ? String(source.exam) : 'tipo não identificado')}{(contractAssessment?.eye ?? source?.eye) ? ` · ${String(contractAssessment?.eye ?? source?.eye)}` : ''}</span>
+                    <span className="mt-1 block text-xs text-text-muted">{formatFileSize(file.size)} · {contractAssessment?.contract.label ?? (source?.exam ? String(source.exam) : 'tipo não identificado')}{(contractAssessment?.eye ?? source?.eye) ? ` · ${String(contractAssessment?.eye ?? source?.eye)}` : ''}</span>
                     {file.canonicalFilename && file.canonicalFilename !== file.filename && (
                       <span className="mt-1 block truncate text-[11px] text-primary" title={file.canonicalFilename}>
                         Nome padronizado: {file.canonicalFilename}
@@ -241,15 +242,6 @@ export function IntakeDocumentsDebug({ preview, localPreviews }: { preview: Inta
   )
 }
 
-function previewExamLabel(exam: string) {
-  const labels: Record<string, string> = {
-    pentacam_corneal_tomography: 'Pentacam',
-    iol_calculation: 'Cálculo de LIO',
-    specular_microscopy: 'Microscopia especular',
-  }
-  return labels[exam] ?? exam.replaceAll('_', ' ')
-}
-
 function previewFieldLabel(field: string) {
   return field.split('.').map((part) => part.replaceAll('_', ' ')).join(' › ')
 }
@@ -257,7 +249,7 @@ function previewFieldLabel(field: string) {
 function previewValue(value: unknown) {
   if (value === null || value === undefined || value === '') return '—'
   if (typeof value === 'boolean') return value ? 'Sim' : 'Não'
-  if (typeof value === 'number') return value.toLocaleString('pt-BR', { maximumFractionDigits: 4 })
+  if (typeof value === 'number') return formatNumber(value, { maximumFractionDigits: 4 })
   if (Array.isArray(value)) return String(value.length) + (value.length === 1 ? ' item' : ' itens')
   if (typeof value === 'object') {
     const count = Object.keys(value as Record<string, unknown>).length
@@ -304,7 +296,7 @@ function IntakeChangeTable({
               key={`${row.exam}-${row.eye ?? 'AO'}-${row.field}-${index}`}
             >
               <td className="px-3 py-2.5 font-semibold text-text-primary">
-                {previewExamLabel(row.exam)}
+                {examShortLabel(row.exam)}
               </td>
               <td className="px-3 py-2.5 font-mono text-text-secondary">
                 {row.eye || '—'}

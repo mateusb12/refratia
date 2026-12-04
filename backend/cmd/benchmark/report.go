@@ -131,7 +131,6 @@ func conclude(run *Run, e *env, baselinePath string, update bool, compareArg, ou
 	ran := map[string]bool{}
 	scoredRan := map[string]bool{} // ran and field-scored (expected rejections are not compared with last_pass.json)
 	run.Failures, run.Why = nil, nil
-	run.Failures = nil
 	infra := append([]string{}, run.RunInfra...)
 	for _, p := range run.Patients {
 		ran[p.Slug] = true
@@ -506,7 +505,7 @@ func render(run *Run) string {
 			}
 		}
 	}
-	w("\n%d ground-truth fields have no app JSON path (not scored; see _field_spec.json).\n", nia)
+	w("\n%d ground-truth fields have no app JSON path (not scored; see extractionfields/field_spec.json).\n", nia)
 	if run.Compare != nil {
 		w("\n## Comparison with previous run\n\nAgainst `%s`%s. Categories: fixed (fail to pass), regressed (pass to fail), still_wrong, still_missing, newly_unverified.\n\n| scope | still_pass | fixed | regressed | still_wrong | still_missing | newly_unverified |\n|---|---|---|---|---|---|---|\n", filepath.Base(filepath.Dir(run.Compare.Against)), map[bool]string{true: " (PARTIAL: only the patients finished so far)", false: ""}[run.Compare.Partial])
 		var sc []string

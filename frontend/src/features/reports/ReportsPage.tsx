@@ -1,36 +1,19 @@
 import { useEffect, useState } from 'react'
-import { API_URL, API_WRITE_TOKEN } from '../../shared/api'
+import { request, writeAuthHeaders } from '../../shared/api'
 import { formatCaseSavedTime, type SavedCase } from '../../shared/cases'
 import type { IntakeAnalysis } from '../../shared/contracts/patient-analysis'
 import { Eyebrow, StatusBadge } from '../../shared/ui'
 import ReportErrorBoundary from './ReportErrorBoundary'
 import ReportView from './ReportView'
-import bundledReport from '../../../data/paciente_compilado.json'
-import { BUNDLED_REPORT_ID, normalizeSavedReport, type ReportData } from './reportModel'
 
-async function loadSavedReport(caseId: string): Promise<ReportData> {
-  const response = await fetch(`${API_URL}/api/cases/${encodeURIComponent(caseId)}`)
-  const body = await response.text()
-  let result: unknown
-  try {
-    result = JSON.parse(body)
-  } catch {
-    throw new Error(`Resposta inválida do servidor (${response.status}). Publique o backend atualizado.`)
-  }
-  if (!response.ok || !result || typeof result !== 'object' || !('analysis' in result)) {
-    throw new Error('Não foi possível carregar a análise deste caso.')
-  }
-  return normalizeSavedReport(result.analysis as IntakeAnalysis)
+async function loadSavedReport(caseId: string) {
+  const result = await request<{ analysis?: IntakeAnalysis } | null>(`/api/cases/${encodeURIComponent(caseId)}`, undefined, 'Não foi possível carregar a análise deste caso')
+  if (!result?.analysis) throw new Error('Não foi possível carregar a análise deste caso.')
+  return result.analysis
 }
 
-async function deleteSavedCase(caseId: string) {
-  const response = await fetch(`${API_URL}/api/cases/${encodeURIComponent(caseId)}`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${API_WRITE_TOKEN}` },
-  })
-  const result = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(result.error ?? 'Não foi possível excluir o caso.')
-}
+const deleteSavedCase = (caseId: string) =>
+  request(`/api/cases/${encodeURIComponent(caseId)}`, { method: 'DELETE', headers: writeAuthHeaders() }, 'Não foi possível excluir o caso')
 
 export default function ReportsPage({
   reportId,
@@ -45,14 +28,14 @@ export default function ReportsPage({
   onBack: () => void
   onDeleted: (caseId: string) => void
 }) {
-  const [saved, setSaved] = useState<{ caseId: string; data: ReportData } | null>(null)
+  const [saved, setSaved] = useState<{ caseId: string; data: IntakeAnalysis } | null>(null)
   const [error, setError] = useState('')
   const [deleting, setDeleting] = useState(false)
 
   useEffect(() => {
     setError('')
     setSaved(null)
-    if (!reportId || reportId === BUNDLED_REPORT_ID) return
+    if (!reportId) return
     let current = true
     loadSavedReport(reportId)
       .then((data) => current && setSaved({ caseId: reportId, data }))
@@ -61,7 +44,7 @@ export default function ReportsPage({
       current = false
     }
   }, [reportId])
-  const loading = Boolean(reportId) && reportId !== BUNDLED_REPORT_ID && !saved && !error
+  const loading = Boolean(reportId) && !saved && !error
 
   async function remove(caseId: string, patientName: string) {
     if (!window.confirm(`Excluir permanentemente o caso de ${patientName || 'este paciente'}?`)) return
@@ -79,23 +62,15 @@ export default function ReportsPage({
 
   const errorBanner = error && <p className="mb-0 mt-3 rounded-lg border border-danger bg-danger-soft p-3 text-sm font-semibold text-danger">{error}</p>
 
-  if (reportId === BUNDLED_REPORT_ID) {
-    return (
-      <ReportErrorBoundary key={reportId} onBack={onBack}>
-        <ReportView bundled data={bundledReport} deleting={false} onBack={onBack} />
-      </ReportErrorBoundary>
-    )
-  }
   if (saved && saved.caseId === reportId) {
     return (
       <ReportErrorBoundary key={reportId} onBack={onBack}>
         {errorBanner}
         <ReportView
-          bundled={false}
           data={saved.data}
           deleting={deleting}
           onBack={onBack}
-          onDelete={() => void remove(saved.caseId, saved.data.patient?.full_name)}
+          onDelete={() => void remove(saved.caseId, saved.data.patient?.full_name ?? '')}
         />
       </ReportErrorBoundary>
     )

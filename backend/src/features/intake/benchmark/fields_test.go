@@ -1,87 +1,98 @@
 package benchmark
 
-import "testing"
+import (
+	"testing"
 
-func completePentacamBenchmarkPayload() map[string]any {
-	return map[string]any{
-		"anterior_cornea": map[string]any{
-			"k1_d": 43.5, "k2_d": 43.8, "km_d": 43.6, "astigmatism_d": 0.2,
-		},
-		"pachymetry":     map[string]any{"thinnest_um": 529.0},
-		"belin_ambrosio": map[string]any{"d": 0.65, "art_max": 416.0},
-		"topometric_indices_8mm": map[string]any{
-			"isv": 10.0, "iva": 0.09, "iha": 4.2, "ihd": 0.018, "ki": 1.01, "cki": 1.0, "tkc": "—",
-		},
-		"corneal_rings": map[string]any{
-			"zernike": map[string]any{"5mm": map[string]any{"z31_coma": 0.097}},
-		},
-		"anterior_segment": map[string]any{"internal_anterior_chamber_depth_mm": 3.36},
-		"cataract_preop":   map[string]any{"total_corneal_z40_6mm_um": 0.287},
-	}
-}
-
-func TestBenchmarkPentacamKeepsSeventeenFields(t *testing.T) {
-	fields, extracted := benchmarkPentacamResult(completePentacamBenchmarkPayload())
-
-	if len(fields) != 17 || extracted != 17 {
-		t.Fatalf("Pentacam benchmark must remain 17/17, got %d/%d", extracted, len(fields))
-	}
-}
+	"refratia/backend/src/features/fileIdentification/extractionfields"
+	"refratia/backend/src/shared/examtype"
+)
 
 func TestBenchmarkFilenameUsesCanonicalClassification(t *testing.T) {
 	got, errorValue := parseBenchmarkFilename("AUTO AO MARIA GORETE.pdf")
 	if errorValue != nil {
 		t.Fatalf("expected new filename format to classify: %v", errorValue)
 	}
-	if got.ExamType != "AUTO" || got.Eye != "AO" {
+	if got.Key != examtype.Refractometry || got.Label != "AUTO" || got.Eye != "AO" {
 		t.Fatalf("unexpected benchmark classification: %+v", got)
 	}
-}
-
-func TestBenchmarkRefractometryAOReportsEachEyeField(t *testing.T) {
-	fields, extracted := benchmarkRefractometryResult(map[string]any{
-		"eyes": map[string]any{
-			"OD": map[string]any{
-				"sphere_d": 1.0,
-				"axis_deg": 90.0,
-			},
-			"OS": map[string]any{
-				"cylinder_d": -0.5,
-			},
-		},
-	}, "AO")
-	if len(fields) != 6 || extracted != 3 {
-		t.Fatalf("expected 3/6 refractometry fields, got %d/%d", extracted, len(fields))
+	if got, err := parseBenchmarkFilename("BIO__OD__X__Y.pdf"); err != nil || got.Key != examtype.IOLCalculation || got.Label != "EYESUITE" {
+		t.Fatalf("legacy alias: %+v %v", got, err)
 	}
 }
 
-func TestBenchmarkMicroscopyFilenameDoesNotCountAsExtraction(t *testing.T) {
-	fields, extracted := benchmarkSpecularMicroscopyResult(map[string]any{}, "AO")
-
-	if len(fields) != 2 || extracted != 0 || fields[0].Found || fields[1].Found {
-		t.Fatalf("microscopy benchmark must remain 0/2, got %#v and %d/%d", fields, extracted, len(fields))
+func TestBenchmarkSpecFieldsCountEachEye(t *testing.T) {
+	perEye := len(extractionfields.Fields(examtype.Refractometry))
+	var result benchmarkResult
+	result.addSpecFields(examtype.Refractometry, "AO", examEyes(map[string]any{"eyes": map[string]any{
+		"OD": map[string]any{"sphere_d": 1.0, "axis_deg": 90.0},
+		"OS": map[string]any{"cylinder_d": -0.5},
+	}}))
+	if len(result.fields) != 2*perEye || result.extracted != 3 {
+		t.Fatalf("got %d/%d, want 3/%d", result.extracted, len(result.fields), 2*perEye)
 	}
 }
 
 func TestBenchmarkMicroscopyAOIsIncompleteWhenOneEyeIsMissing(t *testing.T) {
-	fields, extracted := benchmarkSpecularMicroscopyResult(map[string]any{
-		"eyes": map[string]any{
-			"OD": map[string]any{"cell_density_cells_per_mm2": 2403.0},
-		},
-	}, "AO")
-	if len(fields) != 2 || extracted != 1 || !fields[0].Found || fields[1].Found {
-		t.Fatalf("expected 1/2 microscopy coverage, got %#v and %d/%d", fields, extracted, len(fields))
+	var result benchmarkResult
+	result.addSpecFields(examtype.Specular, "AO", examEyes(map[string]any{"eyes": map[string]any{
+		"OD": map[string]any{"cell_density_cells_per_mm2": 2403.0},
+	}}))
+	var od, os bool
+	for _, field := range result.fields {
+		if field.Key == "cell_density_cells_mm2_od" {
+			od = field.Found
+		}
+		if field.Key == "cell_density_cells_mm2_os" {
+			os = !field.Found
+		}
+	}
+	if !od || !os {
+		t.Fatalf("OD density found and OS missing expected: %#v", result.fields)
 	}
 }
 
-func TestBenchmarkMicroscopyAOIsCompleteWhenBothEyesExist(t *testing.T) {
-	fields, extracted := benchmarkSpecularMicroscopyResult(map[string]any{
-		"eyes": map[string]any{
-			"OD": map[string]any{"cell_density_cells_per_mm2": 2403.0},
-			"OS": map[string]any{"cell_density_cells_per_mm2": 2184.0},
-		},
-	}, "AO")
-	if len(fields) != 2 || extracted != 2 || !fields[0].Found || !fields[1].Found {
-		t.Fatalf("expected 2/2 microscopy coverage, got %#v and %d/%d", fields, extracted, len(fields))
+// The Pentacam payload is one eye, flat (no "eyes" level): every spec field
+// plus the three identity rows.
+func TestBenchmarkPentacamFlatPayloadTotals(t *testing.T) {
+	exam := map[string]any{
+		"anterior_cornea":        map[string]any{"k1_d": 43.1, "k2_d": 44.2},
+		"topometric_indices_8mm": map[string]any{"tkc": "-"},
+	}
+	var result benchmarkResult
+	result.addSpecFields(examtype.Pentacam, "OD", func(string) map[string]any { return exam })
+	result.addIdentity(true, "MARIA", "", "2026-11-04")
+	total := len(extractionfields.Fields(examtype.Pentacam)) + 3
+	if len(result.fields) != total || result.extracted != 5 {
+		t.Fatalf("got %d/%d, want 5/%d", result.extracted, len(result.fields), total)
+	}
+	if result.fields[0].Label == "" || result.fields[0].Label == result.fields[0].Key {
+		t.Fatalf("field without a display label: %+v", result.fields[0])
+	}
+	for _, field := range result.fields {
+		if field.Key == "k1_d_od" && field.Label != "K1 · OD" {
+			t.Fatalf("k1 label = %q", field.Label)
+		}
+	}
+}
+
+// Devices that print the patient always get the name and birth rows, found
+// or not; the others only the exam date.
+func TestBenchmarkIdentityRows(t *testing.T) {
+	var printed, unprinted benchmarkResult
+	printed.addIdentity(true, "", "", "")
+	unprinted.addIdentity(false, "", "", "2026-11-04")
+	if len(printed.fields) != 3 || printed.extracted != 0 {
+		t.Fatalf("printing device: %+v", printed)
+	}
+	if len(unprinted.fields) != 1 || unprinted.fields[0].Key != "identity.exam_date" || unprinted.extracted != 1 {
+		t.Fatalf("non-printing device: %+v", unprinted)
+	}
+}
+
+func TestBenchmarkNoClinicalDataCountsNothing(t *testing.T) {
+	var result benchmarkResult
+	result.addSpecFields(examtype.Specular, "AO", examEyes(nil))
+	if result.extracted != 0 || len(result.fields) == 0 {
+		t.Fatalf("got %d/%d", result.extracted, len(result.fields))
 	}
 }

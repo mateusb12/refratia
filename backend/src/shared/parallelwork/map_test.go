@@ -59,3 +59,23 @@ func TestMapRunsNoMoreWorkersThanCores(t *testing.T) {
 		t.Fatalf("ran %d tasks at once with GOMAXPROCS=1, want 1", maximumRunning.Load())
 	}
 }
+
+// A caller cancelled mid-flight gets the context error, and queued items are
+// not started.
+func TestMapStopsQueuedItemsWhenCallerCancels(t *testing.T) {
+	executionContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var started atomic.Int32
+	_, errorValue := Map(executionContext, []int{1, 2, 3, 4, 5}, 1, func(workContext context.Context, _ int) (int, error) {
+		started.Add(1)
+		cancel()
+		<-workContext.Done()
+		return 0, workContext.Err()
+	})
+	if !errors.Is(errorValue, context.Canceled) {
+		t.Fatalf("got error %v, want context.Canceled", errorValue)
+	}
+	if n := started.Load(); n != 1 {
+		t.Fatalf("%d items started, want 1 (queued items must not run after cancel)", n)
+	}
+}

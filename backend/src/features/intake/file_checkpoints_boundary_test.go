@@ -10,6 +10,8 @@ import (
 	"refratia/backend/src/features/examParsers/eyesuite"
 	"refratia/backend/src/features/examParsers/retinography"
 	"refratia/backend/src/features/examParsers/specularmicroscopy"
+	"refratia/backend/src/shared/fileStorage"
+	"refratia/backend/src/shared/progress"
 )
 
 // boundaryDoc is one upload: its file and the writes its extractor makes (the
@@ -17,7 +19,7 @@ import (
 type boundaryDoc struct {
 	file          UploadedFile
 	examType, eye string
-	write         func(analysis map[string]any, file UploadedFile) error
+	write         func(analysis map[string]any, file UploadedFile, hints fieldHints) error
 }
 
 func retinaDoc(name, sha, patientID, eye string) boundaryDoc {
@@ -27,14 +29,13 @@ func retinaDoc(name, sha, patientID, eye string) boundaryDoc {
 			ExamType: "fundus_retinography", Eye: eye,
 		}},
 		examType: "fundus_retinography", eye: eye,
-		write: func(analysis map[string]any, file UploadedFile) error {
-			_, err := mergeRetinographyResult(analysis, file, retinography.Result{
+		write: func(analysis map[string]any, file UploadedFile, hints fieldHints) error {
+			return mergeRetinographyResult(analysis, file, retinography.Result{
 				PatientID: patientID, Eye: eye, Mode: "Retina", ExamDateTime: "2024-01-01T10:00:00",
 				Exam: map[string]any{"eyes": map[string]any{eye: map[string]any{
 					"patient_id": patientID, "eye": eye, "exam_datetime": "2024-01-01T10:00:00",
 				}}},
 			})
-			return err
 		},
 	}
 }
@@ -46,35 +47,39 @@ func identityDoc(name, sha, fullName, birth string) boundaryDoc {
 		file: UploadedFile{Data: []byte(sha), Metadata: FileMetadata{
 			Filename: name, ContentType: "application/pdf", Size: 3, SHA256: strings.Repeat(sha, 64/len(sha)),
 		}},
-		write: func(analysis map[string]any, file UploadedFile) error {
-			mergeLocalPatientIdentity(analysis, file.Metadata.Filename, fullName, birth, "01/01/2024", "DMY")
+		write: func(analysis map[string]any, file UploadedFile, hints fieldHints) error {
+			mergeLocalPatientIdentity(analysis, identityReading(file.Metadata.Filename, fullName, birth, "01/01/2024", "DMY"))
 			return nil
 		},
 	}
 }
 
-// runBoundaryBatch mirrors extractPatientLocal: prepare, then on a miss the
-// extractor's writes and emitLocalFileResult (which saves the checkpoint).
+// runBoundaryBatch mirrors processFile: reuse, then on a miss the extractor's
+// writes (through writeFile) and finishFile, which saves the checkpoint.
 func runBoundaryBatch(t *testing.T, storage *memoryStorage, force bool, docs []boundaryDoc) (map[string]any, []string) {
 	t.Helper()
-	executionContext := withFileCheckpointStorage(context.Background(), storage, "bucket", force, nil)
+	executionContext := context.Background()
+	checkpoints := &checkpointer{storage: &fileStorage.Repository{API: storage, Bucket: "bucket"}, force: force}
 	analysis := map[string]any{"exams": map[string]any{}}
 	outcomes := []string{}
 	for _, doc := range docs {
-		fileCtx := withCurrentCheckpointFile(executionContext, doc.file)
-		reused, miss, err := prepareFileForIdempotentProcessing(fileCtx, doc.file, analysis)
+		reused, miss, err := checkpoints.reuse(executionContext, doc.file, analysis)
 		if err != nil {
 			outcomes = append(outcomes, "error")
 			return analysis, outcomes
 		}
-		if reused {
+		if reused != nil {
 			outcomes = append(outcomes, "hit")
 			continue
 		}
 		outcomes = append(outcomes, miss)
-		fileCtx = withExtractionStart(fileCtx, analysis)
-		if doc.write(analysis, doc.file) == nil && doc.examType != "" {
-			emitLocalFileResult(fileCtx, doc.file.Metadata.Filename, doc.examType, doc.eye, "extracted", "ok", analysis)
+		start := snapshotExtraction(analysis)
+		written := writeFile(analysis, doc.file, func(hints fieldHints) error { return doc.write(analysis, doc.file, hints) })
+		if written == nil && doc.examType != "" {
+			outcome := fileOutcome{examType: doc.examType, eye: doc.eye, status: progress.FileExtracted, message: "ok"}
+			if err := finishFile(executionContext, doc.file, outcome, analysis, checkpoints, &start); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	return analysis, outcomes
@@ -141,15 +146,13 @@ func specularDoc(name, sha, eye string, density float64) boundaryDoc {
 			ExamType: "specular_microscopy", Eye: eye,
 		}},
 		examType: "specular_microscopy", eye: eye,
-		write: func(analysis map[string]any, file UploadedFile) error {
-			defer validateTouchedEyes(analysis, file, snapshotEyes(analysis))
-			_, err := mergeSpecularResult(analysis, file, specularmicroscopy.Result{
+		write: func(analysis map[string]any, file UploadedFile, hints fieldHints) error {
+			return mergeSpecularResult(analysis, file, specularmicroscopy.Result{
 				ExamDateTime: "2024-01-01T10:00:00",
 				Exam: map[string]any{"eyes": map[string]any{eye: map[string]any{
 					"cell_density_cells_per_mm2": density,
 				}}},
 			})
-			return err
 		},
 	}
 }
@@ -169,8 +172,7 @@ func iolDoc(name, sha string, axialOD, axialOS float64) boundaryDoc {
 			ExamType: "iol_calculation", Eye: "AO",
 		}},
 		examType: "iol_calculation", eye: "AO",
-		write: func(analysis map[string]any, file UploadedFile) error {
-			defer validateTouchedEyes(analysis, file, snapshotEyes(analysis))
+		write: func(analysis map[string]any, file UploadedFile, hints fieldHints) error {
 			mergeEyeSuiteResult(analysis, file, eyesuite.Result{Exam: map[string]any{
 				"device": "IOLMaster", "eyes": map[string]any{"OD": iolEye(axialOD), "OS": iolEye(axialOS)},
 			}})
@@ -254,8 +256,7 @@ func pentacamFile(name, sha, eye string) UploadedFile {
 func pentacamDoc(name, sha, eye string, base float64) boundaryDoc {
 	return boundaryDoc{
 		file: pentacamFile(name, sha, eye), examType: "pentacam_corneal_tomography", eye: eye,
-		write: func(analysis map[string]any, file UploadedFile) error {
-			defer validateTouchedEyes(analysis, file, snapshotEyes(analysis))
+		write: func(analysis map[string]any, file UploadedFile, hints fieldHints) error {
 			mergeLocalPentacamExam(analysis, eye, file.Metadata.Filename, pentacamEye(base, "Normal"))
 			return nil
 		},

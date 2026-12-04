@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // gtAxes collects k1/k2 axis values per eye from a ground-truth file,
@@ -36,10 +38,15 @@ func gtAxes(node any, out map[string]map[string]float64) {
 	}
 }
 
-func readGT(t *testing.T, path string) map[string]map[string]float64 {
+// readGT reads a ground-truth file; only private ones (outside the repo) may
+// be absent.
+func readGT(t *testing.T, path string, private bool) map[string]map[string]float64 {
 	raw, err := os.ReadFile(path)
+	if err != nil && private {
+		t.Skipf("no private ground truth %s", filepath.Base(path))
+	}
 	if err != nil {
-		t.Skipf("no ground truth %s", path)
+		t.Fatal(err)
 	}
 	var doc any
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -51,7 +58,7 @@ func readGT(t *testing.T, path string) map[string]map[string]float64 {
 }
 
 func extractBiometry(t *testing.T, folder string) map[string]any {
-	files, _ := filepath.Glob("../../../../../frontend/data/" + folder + "/*.pdf")
+	files := testcorpus.Glob(t, folder+"/*.pdf")
 	for _, f := range files {
 		n := strings.ToUpper(filepath.Base(f))
 		if !strings.Contains(n, "BIO") && !strings.Contains(n, "EYESUITE") {
@@ -67,7 +74,7 @@ func extractBiometry(t *testing.T, folder string) map[string]any {
 		}
 		return res.Exam["eyes"].(map[string]any)
 	}
-	t.Skipf("no biometry document for %s", folder)
+	t.Fatalf("corpus has no biometry document for %s", folder)
 	return nil
 }
 
@@ -96,12 +103,12 @@ func TestKAxesMatchGroundTruth(t *testing.T) {
 		"creso-aversa": root + "backend/benchmark/groundtruth/creso-aversa.json",
 		"francisco":    root + "backend/benchmark/groundtruth/francisco.json",
 		"maria-gorete": root + "backend/benchmark/groundtruth/maria-gorete.json",
-		"ademildo":     root + "frontend/data/_gt-local/ademildo.json",
+		"ademildo":     filepath.Join(testcorpus.Dir(t), "_gt-local", "ademildo.json"),
 	} {
 		t.Run(folder, func(t *testing.T) {
-			want := readGT(t, gt)
+			want := readGT(t, gt, folder == "ademildo")
 			if len(want) == 0 {
-				t.Skip("no axis ground truth")
+				t.Fatalf("%s has no k1/k2 axis ground truth", gt)
 			}
 			checkAxes(t, folder, want)
 		})

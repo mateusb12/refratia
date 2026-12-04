@@ -40,9 +40,13 @@ NOT_NAMES = {"DE", "DA", "DO", "DOS", "DAS", "AO", "OD", "OE", "OS", "PENTACAM",
 # handwriting/signatures that OCR cannot read) is always NEEDS_REVIEW. Add a type here once its output has been checked.
 KNOWN_LAYOUTS = {"PENTACAM", "BIOMETRIA", "MICROSCOPIA", "TOPOGRAFIA", "CORNEA", "RETINA"}
 CLINICAL_WORDS = {"ESQUERDO", "DIREITO", "RIGHT", "LEFT"}
-DOC_TYPES = [("PENTACAM", "PENTACAM"), ("BIO", "BIOMETRIA"), ("BIOMETRIA", "BIOMETRIA"), ("EYESUITE", "BIOMETRIA"),
-             ("MICROSCOPIA", "MICROSCOPIA"), ("AUTO", "AUTO_REFRACAO"), ("TOPO", "TOPOGRAFIA"),
-             ("CORNEA", "CORNEA"), ("RETINA", "RETINA")]
+# Filename aliases come from the shared exam catalog. The anonymized outputs keep their historical names (the review
+# folders and KNOWN_LAYOUTS use them), so the exams whose filenameLabel differs are named here; the rest use filenameLabel.
+OUTPUT_NAMES = {"iol_calculation": "BIOMETRIA", "specular_microscopy": "MICROSCOPIA", "refractometry": "AUTO_REFRACAO",
+                "corneal_topography_other": "TOPOGRAFIA", "anterior_segment_photo": "CORNEA"}
+EXAM_TYPES = json.loads((Path(__file__).resolve().parents[1] / "src/shared/contracts/exam-types.json").read_text())
+DOC_TYPES = [(alias, OUTPUT_NAMES.get(exam["key"], exam["filenameLabel"]))
+             for exam in EXAM_TYPES for alias in exam["filenameAliases"]]
 
 
 def norm(s):

@@ -13,12 +13,12 @@ Inputs: `field-spec.md`, `persistence-investigation.md`, `ocr-investigation.md` 
 ## C2. Patient row & identity
 - Exactly one `patients` row per real patient; `patients.case_id` added; `identity_key` unique.
 - Batch must be identity-consistent before ANY Garage case write. Unresolved identity → HTTP 422, no case objects, no marker, no SQL rows.
-- Birthdate: day/month order resolved **per document**. Extractors (OCR-owned) emit per identity entry `nascimento_lido` (raw), `timestamp_lido` (raw) and `date_order` ∈ `MDY` (Pentacam) | `DMY` (EyeSuite) | `DMONY` (Nidek/PRK): this is device knowledge, not inferred from the string. `features/patient` (persistence-owned) resolves with the declared `date_order` first, heuristic only if absent. `patient.birth_date` is ISO or absent, never a raw string. Missing → `null`, never age 0, never today's date.
+- Birthdate: day/month order resolved **per document**. Extractors emit per identity entry `nascimento_lido` (raw), `timestamp_lido` (raw) and `date_order` ∈ `MDY` (Pentacam) | `DMY` (EyeSuite) | `DMONY` (Nidek/PRK): this is device knowledge (the per-exam `dateOrder` in `backend/src/features/intake/exam_spec.go`), not inferred from the string. `features/persistence/patient` resolves with the declared `date_order` first, heuristic only if absent. `patient.birth_date` is ISO or absent, never a raw string. Missing → `null`, never age 0, never today's date.
 - Pentacam vs EyeSuite day/month inversion (francisco): protocol 0.B treats it as non-blocking. Persist the Pentacam reading (protocol reference document) and emit an identity warning `data_nascimento_invertida` in the analysis. The benchmark checks that the warning exists and skips the value (needs_human).
 - OCR name typos must not mint a new patient silently: if name differs but other evidence matches, flag it, don't guess. Exact rule is owned by persistence and must be documented in the report.
 
 ## C3. Commit protocol (no distributed tx)
-Garage objects at deterministic keys (unique per source file: include sha256 prefix) → `paciente_compilado.json` → **single SQL transaction** (patient upsert + all exam rows) → receipt. A retry with the same intakeId converges to the same state: no duplicate rows or objects. Garage objects not committed in SQL count as garbage (reconcile script).
+One SQL transaction holding the patient row lock (`backend/src/features/persistence/cases/confirm.go`): Garage objects at deterministic keys (unique per source file: include sha256 prefix) → patient + exam rows → `paciente_compilado.json` last, before COMMIT (restored if COMMIT fails) → receipt. A retry with the same intakeId converges to the same state: no duplicate rows or objects. Garage objects not committed in SQL count as garbage (`cmd/reconcile`, report-only).
 
 ## C4. Field diagnostics (OCR-owned emitter; benchmark consumer)
 In the analyze response: `analysis.extraction_diagnostics: [{file_sha256, exam_type, eye, field, status, stage, page, strategy, bbox:[x,y,w,h], raw_text, error}]`
@@ -30,16 +30,19 @@ In the analyze response: `analysis.extraction_diagnostics: [{file_sha256, exam_t
 - Until the OCR agent emits it, the benchmark infers the stage itself (wrong type → classification; field absent → mapping/region; value present but wrong → recognition/normalization) and labels it `inferred`.
 
 ## C5. Benchmark harness ↔ app
-- Black-box: the benchmark builds the real backend, runs it as a subprocess with `testinfra/test.env` overridden to `POSTGRES_DB=refratia_bench`, `DATABASE_URL=…/refratia_bench`, `BUCKET_NAME=refratia-bench`, on a free port, and drives the exact HTTP calls the frontend makes.
+- Black-box: the benchmark builds the real backend, runs it as a subprocess with `backend/testinfra/test.env` overridden to `POSTGRES_DB=refratia_bench`, `DATABASE_URL=…/refratia_bench`, `BUCKET_NAME=refratia-bench`, on a free port, and drives the exact HTTP calls the frontend makes.
 - Fresh state per run: drop/recreate DB `refratia_bench` and empty bucket `refratia-bench`. Never touch `refratia_test`/`refratia-test` (persistence dev state) or anything outside testinfra.
 - Command: `npm run benchmark` → `go -C backend run ./cmd/benchmark`. Nonzero exit on failure.
 
-## File ownership (implementation phase)
-| Owner | Files |
+## Where each contract lives
+| Contract | Code |
 |---|---|
-| Benchmark | `backend/cmd/benchmark/**`, `backend/benchmark/**` (ground truth values read-only; report bugs to the lead), `docs/pipeline/benchmark*.md`, `package.json` script entry |
-| Persistence | `intake_handlers.go`, `patient_database.go`, `patient_upsert.go`, `exam_database.go`, `exams_storage.go`, `cases.go`, `main.go`, `database/**`, `fileStorage/**`, `features/patient/**` (identity/date canonicalization, merge), `features/intake/classification.go` (draft key naming only), their `_test.go`, `cmd/reconcile/**` |
-| OCR | `features/{pentacam,eyesuite,refractometry,retinography,specularmicroscopy}/**`, `shared/{ocr,pdf}/**`, `local_extraction.go`, `pentacam_integration.go`, `extraction.go`, `file_checkpoints.go`, `intake/benchmark/fields.go`, `pdf_preprocess.go`, `features/intake/classification.go` (classification logic) |
-| Lead | `docs/pipeline/contracts.md`, `testinfra/**`, `database/database.go` dotenv guard |
+| C1 exam rows, exam keys | `backend/src/features/persistence/exams/`, `backend/src/shared/examtype/` |
+| C2 patient identity, dates | `backend/src/features/persistence/patient/`, `backend/src/shared/examdate/` |
+| C3 commit, case layout | `backend/src/features/persistence/cases/`, `backend/src/shared/caselayout/`, `backend/cmd/reconcile/` |
+| C4 diagnostics, file_result | `backend/src/features/intake/` (`field_diagnostics.go`, `local_extraction.go`), `backend/src/shared/progress/` |
+| C5 benchmark | `backend/cmd/benchmark/`, `backend/benchmark/` (ground truth read-only) |
 
-Rules: no patient names, filenames or fixture values hardcoded in app code. Don't edit files you don't own; message the owner instead. Run the full benchmark before claiming a fix.
+Configuration (`.env`, guarded by `REFRATIA_NO_DOTENV`) is read once at startup by `backend/src/shared/config`.
+
+Rules: no patient names, filenames or fixture values hardcoded in app code. Run the full benchmark before claiming a fix.

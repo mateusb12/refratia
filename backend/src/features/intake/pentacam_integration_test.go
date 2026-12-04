@@ -54,10 +54,7 @@ func TestPentacamPartialMergePreservesLocalAuthority(t *testing.T) {
 
 	cataract := od["cataract_preop"].(map[string]any)
 	if cataract["total_corneal_z40_6mm_um"] != 0.25 {
-		t.Fatalf(
-			"fallback não preencheu gap: %v",
-			cataract["total_corneal_z40_6mm_um"],
-		)
+		t.Fatalf("fallback não preencheu gap: %v", cataract["total_corneal_z40_6mm_um"])
 	}
 }
 
@@ -118,10 +115,7 @@ func TestFallbackPromptExistsForPartialExam(t *testing.T) {
 		t.Fatal("fallback parcial não ativado")
 	}
 
-	if !strings.Contains(
-		prompt,
-		"pentacam.OD.cataract_preop.total_corneal_z40_6mm_um",
-	) {
+	if !strings.Contains(prompt, "pentacam.OD.cataract_preop.total_corneal_z40_6mm_um") {
 		t.Fatal("prompt não contém gap exato")
 	}
 }

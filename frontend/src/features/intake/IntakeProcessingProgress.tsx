@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import IntakeFileProgressItem from './IntakeFileProgressItem'
 
-import type {
-  IntakeFileProgressState,
-} from './intakeProgress'
+import { isFinalStatus, type IntakeFileProgressState } from './intakeProgress'
+
+const clock = (seconds: number) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
 
 interface IntakeProcessingProgressProps {
   files: File[]
@@ -44,28 +44,9 @@ export default function IntakeProcessingProgress({
     )
   }, [elapsedSeconds, overallProgress])
 
-  const elapsedLabel =
-    `${String(
-      Math.floor(elapsedSeconds / 60),
-    ).padStart(2, '0')}:${String(
-      elapsedSeconds % 60,
-    ).padStart(2, '0')}`
-
-  const etaLabel = etaSeconds == null
-    ? 'calculando…'
-    : `${String(Math.floor(etaSeconds / 60)).padStart(2, '0')}:${String(etaSeconds % 60).padStart(2, '0')}`
-
-  const finished =
-    files.filter((file) => {
-      const status =
-        fileProgress[file.name]?.status
-
-      return (
-        status === 'extracted' ||
-        status === 'identified' ||
-        status === 'failed'
-      )
-    }).length
+  const elapsedLabel = clock(elapsedSeconds)
+  const etaLabel = etaSeconds == null ? 'calculando…' : clock(etaSeconds)
+  const finished = files.filter((file) => isFinalStatus(fileProgress[file.name]?.status)).length
 
   return (
     <div className="mt-4 rounded-xl border border-primary-border bg-primary-soft p-4">

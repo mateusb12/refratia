@@ -26,14 +26,14 @@ func PlausibleBirth(birthISO, examISO string) bool {
 }
 
 // FromSlashOrder converts "a/b/yyyy" to ISO with the device's declared order
-// ("MDY" or "DMY"). It returns "" when the string is not a valid date in that
-// order. The order is device knowledge, never inferred from the string.
+// (MDY or DMY). It returns "" when the string is not a valid date in that
+// order; it never tries another order.
 func FromSlashOrder(value, order string) string {
 	var layout string
 	switch order {
-	case "MDY":
+	case MDY:
 		layout = "01/02/2006"
-	case "DMY":
+	case DMY:
 		layout = "02/01/2006"
 	default:
 		return ""

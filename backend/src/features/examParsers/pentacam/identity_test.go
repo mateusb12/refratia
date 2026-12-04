@@ -74,7 +74,7 @@ func TestIdentityDropsImplausibleBirthDate(t *testing.T) {
 	for name, birth := range cases {
 		got, err := parsePentacamIdentityWords(panelWords("Nasc.:", birth))
 		if err != nil {
-			// the whole identity is refused only when name AND birth are missing
+			t.Errorf("%s: the name was read, the identity must not be refused: %v", name, err)
 			continue
 		}
 		if got.BirthDateRaw != "" || got.BirthDateIssue != "conflicting" {

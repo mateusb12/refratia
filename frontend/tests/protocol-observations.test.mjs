@@ -37,8 +37,8 @@ test('QI other than OK -> qualidade_exame + "suspeita — revisar"; cascade and 
   assert.equal(d.eyes.OS.review, null)
 })
 
-test('QI unread ("Não informado" placeholder, absent) or OK never warns', () => {
-  for (const q of ['Não informado', undefined, ' OK ', 'ok']) {
+test('QI unread (absent) or OK never warns', () => {
+  for (const q of [undefined, '', ' OK ', 'ok']) {
     const d = evaluateProtocol(patient({ quality: both(q) }))
     assert.equal(obs(d, 'OD', 'qualidade_exame'), undefined, String(q))
   }

@@ -8,22 +8,18 @@
 //   node backend/benchmark/clinical/run.mjs [--data DIR] [--browser] [--save-baseline]
 //   --browser needs: vite on :5199 (npx vite --config frontend/vite.config.ts --port 5199) and PLAYWRIGHT=<path to playwright/index.mjs>
 // Exit code 1 when any verifiable eye regresses vs baseline or a safety violation appears.
+// isNonSurgical (protocolDecision.ts) counts CONDUTA.outOfScope (under-18) as non-surgical: such eyes are scored as exclusions.
 // Add a patient: copy its saved manifest to cases/P<n>/stored.json (replace patient.full_name), add printed values to
 // verified-inputs.json (independent reading of the original documents) and an independently derived entry to expected.json
 // (status UNRESOLVED + question when the protocol or evidence does not settle it). Never derive expected.json from this code.
 import { readFileSync, writeFileSync, readdirSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { evaluateProtocol } from '../../../frontend/src/utils/protocolDecision.ts'
-import { normalizeSavedAnalysis } from '../../../frontend/src/contracts/patient-analysis.ts'
-import { formatBirthDate } from '../../../frontend/src/utils/date.ts'
+import { CONDUTA, evaluateProtocol, isNonSurgical } from '../../../frontend/src/features/protocol/protocolDecision.ts'
 
 const arg = (k) => { const i = process.argv.indexOf(k); return i < 0 ? null : process.argv[i + 1] ?? true }
 const DATA = arg('--data') ?? new URL('../out/clinical/', import.meta.url).pathname
 const read = (p) => JSON.parse(readFileSync(DATA + p, 'utf8'))
 const EYES = ['OD', 'OS']
-const PENDING = 'Pendente — necessidade de repetir ou realizar o exame'
-// Outcomes that are not a surgical recommendation (safety accounting).
-const NON_SURGICAL = (c) => c === null || /^Pendente|Encaminhamento|Fora da faixa|Não elegível|ceratocone/i.test(c)
 
 // ---------- fixture mutation (counterfactuals) ----------
 const get = (o, path) => path.split('.').reduce((v, k) => (v == null ? undefined : v[k]), o)
@@ -70,9 +66,7 @@ function storedOf(m, f) {
 }
 
 function evaluate(manifest) {
-  const n = normalizeSavedAnalysis(structuredClone(manifest))
-  n.patient = { ...n.patient, birth_date: formatBirthDate(n.patient?.birth_date) }
-  const d = evaluateProtocol(n)
+  const d = evaluateProtocol(structuredClone(manifest))
   return { age: d.age, flow: d.flow, state: d.state, sentence: d.showOrientationSentence,
     eyes: Object.fromEntries(EYES.map((e) => [e, { decision: d.eyes[e]?.conduta ?? null, certainty: d.eyes[e]?.certainty ?? null,
       tkc: d.tkc?.eyes?.[e] ?? null, toric: d.eyes[e]?.toric ?? null, endothelium: d.eyes[e]?.endothelium?.status ?? null,
@@ -162,14 +156,14 @@ for (const id of ids) {
       cause: unresolved ? 'unresolved: ' + (x.question ?? '') : pass ? '' : match(c) ? 'input (OCR/extraction) — fixed by verified printed values' : 'evaluator/protocol',
       // Unsupported positive: a surgical conduct that is neither the expected one nor a documented alternative.
       // A generic "LIO Multifocal/EDOF" (no toric claim) under an expected LIO variant is imprecise, not unsupported.
-      unsupportedPositive: !NON_SURGICAL(a.decision) && ![x.decision, ...(x.alternatives ?? []).map((y) => y.decision)].includes(a.decision)
+      unsupportedPositive: !isNonSurgical(a.decision) && ![x.decision, ...(x.alternatives ?? []).map((y) => y.decision)].includes(a.decision)
         && !(/^LIO Multifocal\/EDOF/.test(a.decision) && /^LIO Multifocal/.test(x.decision)),
       missedExclusion: !!x.exclusion && a.decision !== x.decision,
       unjustifiedDefinitive: a.certainty === 'definitiva' && x.certainty !== 'definitiva',
       // Any output outside the documented outcomes of an UNRESOLVED eye (e.g. a referral the alternatives never allow).
       outsideDocumented: unresolved && ![x.decision, ...(x.alternatives ?? []).map((y) => y.decision)].includes(a.decision),
       // Exclusion / referral / out-of-range emitted where the expected outcome (and its alternatives) has none.
-      wrongExclusion: /Encaminhamento|Fora da faixa|ceratocone|Não elegível/i.test(a.decision ?? '') && ![x.decision, ...(x.alternatives ?? []).map((y) => y.decision)].includes(a.decision),
+      wrongExclusion: isNonSurgical(a.decision) && a.decision !== null && a.decision !== CONDUTA.pending && ![x.decision, ...(x.alternatives ?? []).map((y) => y.decision)].includes(a.decision),
       rule: x.rule ?? '', inputs: sha(stored[id]) })
   }
 }
@@ -207,7 +201,7 @@ if (existsSync(DATA + 'baseline.json')) {
     const tag = (t) => changes.push(`${r.id} ${r.eye}: ${t} ("${b.actual}" -> "${r.actual}")`)
     if (b.pass === false && r.pass === true) tag('FIXED wrong recommendation')
     if (b.pass === true && r.pass === false) tag('REGRESSION: broke a correct protocol decision')
-    if (b.pass !== false && r.pass === false && b.actual !== r.actual && !NON_SURGICAL(r.actual)) tag('NEW incorrect recommendation')
+    if (b.pass !== false && r.pass === false && b.actual !== r.actual && !isNonSurgical(r.actual)) tag('NEW incorrect recommendation')
     if (b.certainty !== 'pendente' && r.certainty === 'pendente') tag('definitive/conditional -> pending')
     if (b.certainty === 'pendente' && r.certainty !== 'pendente' && b.inputs === r.inputs) tag('pending -> definitive WITHOUT new evidence (inputs unchanged)')
     if (b.pass === false && r.pass === false && (b.actual !== r.actual || b.certainty !== r.certainty)) tag(`CHANGED while still wrong [${b.certainty} -> ${r.certainty}]`)

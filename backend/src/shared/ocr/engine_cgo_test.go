@@ -11,18 +11,13 @@ import (
 
 	"refratia/backend/src/shared/ocr"
 	pdfutil "refratia/backend/src/shared/pdf"
+	"refratia/backend/src/shared/testcorpus"
 )
 
 // The resident engine must print byte-for-byte what the CLI printed, for every
 // mode the extractors use, on crops of a real report.
 func TestResidentEngineMatchesCLI(t *testing.T) {
-	if os.Getenv("REFRATIA_RUN_INTEGRATION_TESTS") != "1" {
-		t.Skip("teste de integração desabilitado; use REFRATIA_RUN_INTEGRATION_TESTS=1")
-	}
-	pdfData, readError := os.ReadFile("../../../../frontend/data/maria-gorete/PENTACAM OD MARIA GORETE.pdf")
-	if readError != nil {
-		t.Skip(readError)
-	}
+	pdfData := testcorpus.Read(t, "maria-gorete/PENTACAM OD MARIA GORETE.pdf")
 	executionContext := context.Background()
 	pagePNG, renderError := pdfutil.RenderPageAtDPI(executionContext, pdfData, 1, 150)
 	if renderError != nil {
@@ -49,7 +44,7 @@ func TestResidentEngineMatchesCLI(t *testing.T) {
 		}
 	}
 
-	// RunTesseractTSV used to pass no --psm at all.
+	// PSM 3 is what the CLI does without --psm.
 	pageFile := t.TempDir() + "/page.png"
 	if writeError := os.WriteFile(pageFile, pagePNG, 0o600); writeError != nil {
 		t.Fatal(writeError)
@@ -58,8 +53,8 @@ func TestResidentEngineMatchesCLI(t *testing.T) {
 	if defaultError != nil {
 		t.Fatal(defaultError)
 	}
-	if got, _ := ocr.RunTesseractTSV(executionContext, pagePNG); got != string(defaultOutput) {
-		t.Fatal("RunTesseractTSV differs from the CLI without --psm")
+	if got, _ := ocr.Recognize(executionContext, pagePNG, 3, "", true); got != string(defaultOutput) {
+		t.Fatal("PSM 3 differs from the CLI without --psm")
 	}
 
 	type mode struct {
