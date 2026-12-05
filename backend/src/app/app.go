@@ -51,6 +51,7 @@ func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config, 
 	router.HandleFunc("/api/intakes/engines", intakeHandler.ExtractionEngines)
 	router.HandleFunc("/api/intakes/inspect", runs.Audit(progressTracking.KindInspect, intake.InspectIntakeHandler))
 	router.HandleFunc("/api/benchmark/extract-fields", benchmark.ExtractFieldsHandler)
+	router.HandleFunc("/api/intakes/anonymization/approve", intakeHandler.ApproveAnonymization)
 	router.HandleFunc("/api/intakes/confirm", runs.Audit(progressTracking.KindConfirm, intakeHandler.ConfirmIntake))
 	router.HandleFunc("/api/intakes/runs/", runs.ServeRun)
 	router.HandleFunc("/api/intakes/", intakeHandler.DeleteIntake)

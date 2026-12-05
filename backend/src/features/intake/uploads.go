@@ -16,6 +16,9 @@ type UploadedFile struct {
 	Metadata   FileMetadata
 	Data       []byte
 	Anonymized bool
+	// ApprovedSHA256: the SHA-256 the operator approved for this anonymized
+	// copy; Claude Vision sends Data only when it still hashes to it.
+	ApprovedSHA256 string
 }
 
 // ReadUploads reads the multipart "files" field (upload.Read), answering the

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -180,7 +181,7 @@ func (handler Handler) AnalyzeIntake(responseWriter http.ResponseWriter, request
 	case "identity":
 		payload, failure = claudeIdentityPhase(requestContext, input.files)
 	case "anonymize":
-		payload, failure = claudeAnonymizePhase(requestContext, client, input.files)
+		payload, failure = claudeAnonymizePhase(requestContext, client, input.files, input.localIdentity)
 	default:
 		payload, failure = handler.analyze(requestContext, request, input, phases)
 	}
@@ -298,15 +299,36 @@ func claudeIdentityPhase(requestContext context.Context, files []UploadedFile) (
 	return map[string]any{"fullName": patient["full_name"], "birthDate": patient["birth_date"]}, nil
 }
 
+// claudeIdentityFingerprint resolves the identity like the extraction does.
+func claudeIdentityFingerprint(requestContext context.Context, files []UploadedFile, typed LocalIdentity) (string, string, string, *intakeError) {
+	identity, _, _, errorValue := claudePatientIdentity(requestContext, files, typed)
+	if errorValue != nil {
+		return "", "", "", &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
+	}
+	patient, _ := identity["patient"].(map[string]any)
+	name, birthDate := fmt.Sprint(patient["full_name"]), fmt.Sprint(patient["birth_date"])
+	return name, birthDate, anonymizationIdentitySHA(name, birthDate), nil
+}
+
 // claudeAnonymizePhase anonymizes the uploads locally and stores them for the
 // operator's review; the token then authorizes the Claude extraction.
-func claudeAnonymizePhase(requestContext context.Context, client *fileStorage.Repository, files []UploadedFile) (map[string]any, *intakeError) {
-	token := caselayout.NewAnonymizationToken()
-	anonymous, errorValue := anonymizeClaudeFiles(requestContext, client, files, token)
+// The patient identity (typed, else read locally from the EyeSuite) is what
+// the redaction is verified against; without it nothing is anonymized.
+func claudeAnonymizePhase(requestContext context.Context, client *fileStorage.Repository, files []UploadedFile, typed LocalIdentity) (map[string]any, *intakeError) {
+	name, birthDate, identitySHA, failure := claudeIdentityFingerprint(requestContext, files, typed)
+	if failure != nil {
+		return nil, failure
+	}
+	targets, errorValue := newAnonymizerTargets(name, birthDate, files)
 	if errorValue != nil {
 		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
 	}
-	if saveAnonymizationManifest(requestContext, client, token, anonymous) != nil {
+	token := caselayout.NewAnonymizationToken()
+	anonymous, errorValue := anonymizeClaudeFiles(requestContext, client, files, token, targets)
+	if errorValue != nil {
+		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
+	}
+	if saveAnonymizationManifest(requestContext, client, token, identitySHA, anonymous) != nil {
 		return nil, &intakeError{status: http.StatusBadGateway, message: "não foi possível guardar a conferência de anonimização"}
 	}
 	preview, errorValue := anonymizationPreview(requestContext, client, token, anonymous)
@@ -396,19 +418,36 @@ func (handler Handler) extract(requestContext context.Context, request *http.Req
 	if token == "" {
 		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: "confirme a anonimização antes de iniciar o Claude Vision"}
 	}
-	claudeFiles, errorValue := loadAnonymizedClaudeFiles(requestContext, handler.Storage, token, input.files)
-	if errorValue != nil {
-		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
-	}
-	progress.Report(requestContext, 9, "anonymization", "Anonimizando documentos localmente")
-	progress.Report(requestContext, 10, "identity", "Lendo identificação do paciente localmente")
+	progress.Report(requestContext, 9, "identity", "Lendo identificação do paciente localmente")
 	identity, identitySource, eyesuiteRead, errorValue := claudePatientIdentity(requestContext, input.files, input.localIdentity)
 	if errorValue != nil {
 		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
 	}
-	analysis, errorValue := extractPatientClaude(progress.WithRange(requestContext, 12, 88), handler.Claude, input.claudeStatus, claudeFiles, identity, identitySource)
+	// The reviewed copies are used only for the same originals, identity and
+	// anonymizer version they were reviewed with.
+	patient, _ := identity["patient"].(map[string]any)
+	claudeFiles, approval, errorValue := loadAnonymizedClaudeFiles(requestContext, handler.Storage, token,
+		anonymizationIdentitySHA(fmt.Sprint(patient["full_name"]), fmt.Sprint(patient["birth_date"])), input.files, time.Now())
+	if errorValue != nil {
+		return nil, &intakeError{status: http.StatusUnprocessableEntity, message: errorValue.Error()}
+	}
+	progress.Report(requestContext, 10, "anonymization", "Anonimização conferida")
+	localDates := claudeLocalMeasurementDates(requestContext, input.files)
+	analysis, errorValue := extractPatientClaude(progress.WithRange(requestContext, 12, 88), handler.Claude, input.claudeStatus, claudeFiles, identity, identitySource, localDates)
 	if errorValue != nil {
 		return nil, &intakeError{status: http.StatusBadGateway, message: errorValue.Error()}
+	}
+	// Kept with the case: what the operator confirmed and was sent, and when.
+	// The operator's identity is not authenticated (no per-person login).
+	if notes, ok := analysis["extraction_notes"].(map[string]any); ok {
+		sent := make([]any, len(approval.Manifest.Files))
+		for index, entry := range approval.Manifest.Files {
+			sent[index] = map[string]any{"original_sha256": entry.OriginalSHA, "anonymized_sha256": entry.AnonymizedSHA}
+		}
+		notes["anonymization_approval"] = map[string]any{
+			"operator_confirmed": approval.OperatorConfirmed, "operator_identity_authenticated": false, "approved_at": approval.ApprovedAt, "anonymizer_version": approval.Manifest.Version,
+			"identity_sha256": approval.Manifest.IdentitySHA, "files": sent,
+		}
 	}
 	progress.Report(requestContext, 89, "identity", "Lendo datas dos exames localmente")
 	claudeLocalExamDates(requestContext, input.files, analysis, eyesuiteRead)
@@ -512,6 +551,31 @@ func hasCompleteOpticalBiometry(files []UploadedFile) bool {
 		}
 	}
 	return hasAO || (hasOD && hasOS)
+}
+
+// ApproveAnonymization records the operator's explicit confirmation of a
+// reviewed anonymization (POST {"token", "confirmed": true}). It records no
+// identity: RefratIA has no per-person login. The extraction then accepts
+// only the approved copies (loadAnonymizedClaudeFiles).
+func (handler Handler) ApproveAnonymization(responseWriter http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPost {
+		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Token     string `json:"token"`
+		Confirmed bool   `json:"confirmed"`
+	}
+	if json.NewDecoder(io.LimitReader(request.Body, httpresponse.MaxRequestBody)).Decode(&body) != nil {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "payload inválido")
+		return
+	}
+	approval, errorValue := approveAnonymization(request.Context(), handler.Storage, body.Token, body.Confirmed, time.Now())
+	if errorValue != nil {
+		httpresponse.WriteError(responseWriter, http.StatusUnprocessableEntity, errorValue.Error())
+		return
+	}
+	httpresponse.WriteJSON(responseWriter, http.StatusOK, map[string]any{"operatorConfirmed": approval.OperatorConfirmed, "approvedAt": approval.ApprovedAt})
 }
 
 func anonymizationPreview(ctx context.Context, client *fileStorage.Repository, token string, files []UploadedFile) (map[string]any, error) {

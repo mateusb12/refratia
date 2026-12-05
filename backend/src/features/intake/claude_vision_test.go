@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"refratia/backend/src/features/fileIdentification/extractionfields"
 	"refratia/backend/src/shared/config"
+	"refratia/backend/src/shared/upload"
+	"strings"
 	"testing"
 )
 
@@ -24,7 +26,7 @@ func TestMergeClaudeResultMapsValidatesAndKeepsDash(t *testing.T) {
 			{Eye: "OS", Field: "k2_d", Status: "read", Value: ptr(42.1), Page: 3}, // wrong eye for an OD file
 			{Eye: "OD", Field: "invented_index", Status: "read", Value: ptr(1.0), Page: 1},
 		},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +58,7 @@ func TestMergeClaudeResultMapsValidatesAndKeepsDash(t *testing.T) {
 	if entry["timestamp_lido"] != "2026-11-06 09:56:02" || entry["date_order"] != "MDY" {
 		t.Errorf("identity entry = %v", entry)
 	}
-	if _, err := mergeClaudeResult(map[string]any{}, file, "pentacam_corneal_tomography", claudeFileResult{ExamType: "iol_calculation"}); err == nil {
+	if _, err := mergeClaudeResult(map[string]any{}, file, "pentacam_corneal_tomography", claudeFileResult{ExamType: "iol_calculation"}, nil); err == nil {
 		t.Error("exam type mismatch accepted")
 	}
 }
@@ -81,7 +83,7 @@ func TestMergeClaudeResultStoresSigned4mmComaPerEye(t *testing.T) {
 		}},
 	} {
 		file := UploadedFile{Metadata: FileMetadata{Filename: "PENTACAM_" + f.eye + ".pdf", SHA256: f.eye, Eye: f.eye}}
-		if _, err := mergeClaudeResult(analysis, file, "pentacam_corneal_tomography", claudeFileResult{ExamType: "pentacam_corneal_tomography", Measurements: f.read}); err != nil {
+		if _, err := mergeClaudeResult(analysis, file, "pentacam_corneal_tomography", claudeFileResult{ExamType: "pentacam_corneal_tomography", Measurements: f.read}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -113,11 +115,15 @@ func TestClaudeVisionRejectsDocumentsNotAnonymizedLocally(t *testing.T) {
 	claude := config.Claude{Fixture: fixture, Model: "claude-sonnet-5-5"}
 	status := claudeVisionStatus(claude)
 	for name, file := range map[string]UploadedFile{
-		"original upload":       {Data: []byte("original"), Metadata: FileMetadata{Filename: "x.pdf", ContentType: "application/pdf", ExamType: "pentacam_corneal_tomography", Eye: "OD"}},
-		"anonymized, not a PDF": {Data: []byte("img"), Anonymized: true, Metadata: FileMetadata{Filename: "x.jpg", ContentType: "image/jpeg", ExamType: "pentacam_corneal_tomography", Eye: "OD"}},
+		"original upload":          {Data: []byte("original"), Metadata: FileMetadata{Filename: "x.pdf", ContentType: "application/pdf", ExamType: "pentacam_corneal_tomography", Eye: "OD"}},
+		"anonymized, not a PDF":    {Data: []byte("img"), Anonymized: true, Metadata: FileMetadata{Filename: "x.jpg", ContentType: "image/jpeg", ExamType: "pentacam_corneal_tomography", Eye: "OD"}},
+		"anonymized, not approved": {Data: []byte("pdf"), Anonymized: true, Metadata: FileMetadata{Filename: "x.pdf", ContentType: "application/pdf", ExamType: "pentacam_corneal_tomography", Eye: "OD"}},
+		"bytes changed after approval": {Data: []byte("pdf2"), Anonymized: true, ApprovedSHA256: upload.SHA256Hex([]byte("pdf")),
+			Metadata: FileMetadata{Filename: "x.pdf", ContentType: "application/pdf", ExamType: "pentacam_corneal_tomography", Eye: "OD"}},
 	} {
-		if _, err := extractPatientClaude(t.Context(), claude, status, []UploadedFile{file}, nil, ""); err == nil {
-			t.Errorf("%s accepted", name)
+		_, err := extractPatientClaude(t.Context(), claude, status, []UploadedFile{file}, nil, "", nil)
+		if err == nil || (file.Anonymized && file.Metadata.ContentType == "application/pdf" && !strings.Contains(err.Error(), "aprovado")) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

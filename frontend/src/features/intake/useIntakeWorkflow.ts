@@ -354,6 +354,19 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
       return
     }
 
+    if (engine === 'claude' && anonymizationPreview) {
+      try {
+        await request('/api/intakes/anonymization/approve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: anonymizationPreview.token, confirmed: true }),
+        }, 'Não foi possível registrar a aprovação da anonimização')
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'Não foi possível registrar a aprovação da anonimização.')
+        return
+      }
+    }
+
     await followAnalysis((signal) => fetch(`${API_URL}/api/intakes/analyze?stream=1${forceReprocess ? '&force=1' : ''}`, {
       method: 'POST',
       headers: { Accept: 'application/x-ndjson' },
@@ -421,6 +434,8 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     void deleteDraft()
     setFiles((current) => current.filter((item) => item.sha256 !== sha256))
     setPreview(null)
+    // The reviewed anonymization covered the old file set: review again.
+    setAnonymizationPreview(null)
   }
 
   function setClassification(sha256: string, change: Partial<Pick<IntakeClassification, 'examType' | 'eye'>>) {

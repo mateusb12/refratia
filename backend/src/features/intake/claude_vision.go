@@ -32,6 +32,7 @@ import (
 	"refratia/backend/src/shared/httpresponse"
 	"refratia/backend/src/shared/parallelwork"
 	progress "refratia/backend/src/shared/progress"
+	"refratia/backend/src/shared/upload"
 )
 
 // ClaudeVisionStatus is what the upload UI needs to enable the engine.
@@ -313,6 +314,34 @@ func claudeLocalExamDates(ctx context.Context, originals []UploadedFile, analysi
 	}
 }
 
+// claudeLocalMeasurementDates reads each original EyeSuite's per-eye
+// measurement date locally ("LS900 27/11/2026"), keyed by SHA-256 then eye.
+// A failed read leaves the field missing (its diagnostic says so).
+func claudeLocalMeasurementDates(ctx context.Context, originals []UploadedFile) map[string]map[string]string {
+	result := map[string]map[string]string{}
+	for _, file := range originals {
+		if file.Metadata.ExamType != examtype.IOLCalculation {
+			continue
+		}
+		read, err := eyesuite.ExtractPDF(ctx, file.Data)
+		if err != nil {
+			log.Printf("intake: local measurement date of %.8s not read: %v", file.Metadata.SHA256, err)
+			continue
+		}
+		eyes, _ := read.Exam["eyes"].(map[string]any)
+		for eyeName, raw := range eyes {
+			payload, _ := raw.(map[string]any)
+			if date, _ := payload["measurement_date"].(string); date != "" {
+				if result[file.Metadata.SHA256] == nil {
+					result[file.Metadata.SHA256] = map[string]string{}
+				}
+				result[file.Metadata.SHA256][eyeName] = date
+			}
+		}
+	}
+	return result
+}
+
 // loadClaudeFixture reads a recorded answer file: {"files": {"<sha256>":
 // claudeFileResult}}, replayed instead of calling the API.
 func loadClaudeFixture(path string) (map[string]claudeFileResult, error) {
@@ -330,11 +359,17 @@ func loadClaudeFixture(path string) (map[string]claudeFileResult, error) {
 }
 
 // extractPatientClaude: status is the engine status the handler checked.
-func extractPatientClaude(ctx context.Context, claude config.Claude, status ClaudeVisionStatus, files []UploadedFile, identity map[string]any, identitySource string) (map[string]any, error) {
+// localDates: per original SHA-256, the measurement date of each eye read
+// locally (claudeLocalMeasurementDates); Claude only sees them blacked out.
+func extractPatientClaude(ctx context.Context, claude config.Claude, status ClaudeVisionStatus, files []UploadedFile, identity map[string]any, identitySource string, localDates map[string]map[string]string) (map[string]any, error) {
 	examKeys := make([]string, len(files))
 	for index, file := range files {
 		if !file.Anonymized || file.Metadata.ContentType != "application/pdf" {
 			return nil, fmt.Errorf("%s não passou pelo gate local de anonimização; o Claude Vision não aceita documentos originais", file.Metadata.Filename)
+		}
+		// Exactly the bytes the operator approved, or nothing is sent.
+		if file.ApprovedSHA256 == "" || upload.SHA256Hex(file.Data) != file.ApprovedSHA256 {
+			return nil, fmt.Errorf("%s não corresponde ao documento anonimizado aprovado; o Claude Vision não o envia", file.Metadata.Filename)
 		}
 		examKeys[index] = file.Metadata.ExamType
 		if !claudeVisionSupports(examKeys[index]) {
@@ -382,7 +417,7 @@ func extractPatientClaude(ctx context.Context, claude config.Claude, status Clau
 	analysis := map[string]any{}
 	evidence := []any{}
 	for index, file := range files {
-		fileEvidence, err := mergeClaudeResult(analysis, file, examKeys[index], results[index])
+		fileEvidence, err := mergeClaudeResult(analysis, file, examKeys[index], results[index], localDates[file.Metadata.SHA256])
 		if err != nil {
 			return nil, err
 		}
@@ -413,19 +448,19 @@ func extractPatientClaude(ctx context.Context, claude config.Claude, status Clau
 // extractionfields (invalid values removed, never coerced), TKC dash as the
 // same not_applicable/recognition hint, an identity entry with an ISO
 // timestamp. It returns the file's evidence.
-func mergeClaudeResult(analysis map[string]any, file UploadedFile, examKey string, result claudeFileResult) (map[string]any, error) {
+func mergeClaudeResult(analysis map[string]any, file UploadedFile, examKey string, result claudeFileResult, localDates map[string]string) (map[string]any, error) {
 	if result.ExamType != examKey {
 		return nil, fmt.Errorf("%s: classificado como %s, mas o Claude identificou %s; revise a classificação", file.Metadata.Filename, examKey, result.ExamType)
 	}
 	var evidence map[string]any
 	writeFile(analysis, file, func(hints fieldHints) error {
-		evidence = writeClaudeResult(analysis, file, examKey, result, hints)
+		evidence = writeClaudeResult(analysis, file, examKey, result, hints, localDates)
 		return nil
 	})
 	return evidence, nil
 }
 
-func writeClaudeResult(analysis map[string]any, file UploadedFile, examKey string, result claudeFileResult, fieldHints fieldHints) map[string]any {
+func writeClaudeResult(analysis map[string]any, file UploadedFile, examKey string, result claudeFileResult, fieldHints fieldHints, localDates map[string]string) map[string]any {
 	fields := map[string]extractionfields.Field{}
 	for _, field := range extractionfields.Fields(examKey) {
 		fields[field.Name] = field
@@ -482,6 +517,23 @@ func writeClaudeResult(analysis map[string]any, file UploadedFile, examKey strin
 			continue
 		}
 		hints[m.Eye] = append(hints[m.Eye], hint)
+	}
+	// The measurement date is blacked out in what Claude saw: the local
+	// reading of the original is the value (it replaces anything Claude sent).
+	if dateField, ok := fields["measurement_date"]; ok {
+		for eyeName, date := range localDates {
+			if !slices.Contains(allowedEyes, eyeName) {
+				continue
+			}
+			eye, _ := eyes[eyeName].(map[string]any)
+			if eye == nil {
+				eye = map[string]any{}
+				eyes[eyeName] = eye
+			}
+			setPath(eye, dateField.Path, date)
+			hints[eyeName] = append(slices.DeleteFunc(hints[eyeName], func(h extractionfields.Hint) bool { return h.Spec == "measurement_date" }),
+				extractionfields.Hint{Spec: "measurement_date", Page: 1, Strategy: "local_ocr_tesseract"})
+		}
 	}
 	for eyeName, eyeHints := range hints {
 		fieldHints.add(examKey, eyeName, eyeHints)

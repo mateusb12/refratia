@@ -117,7 +117,8 @@ export default function NewAnalysisPage({
   const stepNumber = (step: IntakeStep) => visibleSteps.filter((visible) => !isStepAfter(visible, step)).length
   const workflowStep: IntakeStep = preview
     ? intake.step
-    : claudeSelected && anonymizationPreview
+    // The operator may go back to the files (e.g. to remove one) while a review is open.
+    : claudeSelected && anonymizationPreview && !isStepAfter('anonymize', intake.step)
       ? 'anonymize'
       : files.length > 0 ? intake.step : 'upload'
   const beforeClassify = isStepAfter('classify', workflowStep)
@@ -233,6 +234,7 @@ export default function NewAnalysisPage({
                           disabled={busy || blockedReason !== ''}
                           onClick={() => {
                             if (beforeClassify) goToStep('classify')
+                            else if (claudeSelected && anonymizationPreview) goToStep('anonymize')
                             else void analyze()
                           }}
                         >
