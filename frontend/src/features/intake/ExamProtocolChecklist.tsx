@@ -1,7 +1,9 @@
-import { classifyFilename, examShortLabel, type ExamKey, type Eye } from '../../shared/contracts/examCatalog'
+import { examShortLabel, type ExamKey, type Eye } from '../../shared/contracts/examCatalog'
+import type { IntakeClassification } from '../../shared/contracts/intake'
 import { fileIcon } from '../../shared/fileIcon'
 import { formatFileSize } from '../../shared/format'
 import { examEyes, isExamComplete, OPTIONAL_EXAMS, REQUIRED_EXAMS } from './examProtocol'
+import type { IntakeFile } from './intakeCheckpoint'
 
 interface ParsedExamFile {
   examType: ExamKey
@@ -216,16 +218,12 @@ function ExamRow({
   )
 }
 
-export default function ExamProtocolChecklist({ files }: { files: File[] }) {
-  const parsed = files
-    .map((file) => {
-      const classification = classifyFilename(file.name)
-      return classification ? { ...classification, file } : null
-    })
-    .filter(
-      (file): file is ParsedExamFile =>
-        file !== null,
-    )
+// classifications: the workflow's per-file choice (operator, else content inspection, else filename).
+export default function ExamProtocolChecklist({ files, classifications }: { files: IntakeFile[], classifications: Record<string, IntakeClassification> }) {
+  const parsed = files.flatMap(({ file, sha256 }): ParsedExamFile[] => {
+    const { examType, eye } = classifications[sha256] ?? {}
+    return examType && eye ? [{ examType, eye, file }] : []
+  })
 
   const requiredStatuses = requiredExamSlots.map((slot) => ({
     slot,

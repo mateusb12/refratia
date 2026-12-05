@@ -31,7 +31,7 @@ func Migrate(db *gorm.DB) error {
 }
 
 // Routes returns the full API, wrapped in CORS.
-func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config) http.Handler {
+func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config, ready func() bool) http.Handler {
 	caseHandler := cases.Handler{Database: db, Storage: store, WriteToken: settings.WriteToken}
 	examHandler := exams.Handler{Database: db, Storage: store, WriteToken: settings.WriteToken}
 	intakeHandler := intake.Handler{Database: db, Storage: store, OpenAI: settings.OpenAI, Claude: settings.Claude}
@@ -39,6 +39,7 @@ func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config) 
 
 	router := http.NewServeMux()
 	router.HandleFunc("/health", healthHandler)
+	router.HandleFunc("/ready", readinessHandler(ready))
 	router.HandleFunc("/api/cases", caseHandler.ServeCases)
 	router.HandleFunc("/api/cases/", caseHandler.ServeCase)
 	router.HandleFunc("/api/exams/download", examHandler.ServeDownload)
@@ -54,6 +55,22 @@ func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config) 
 	router.HandleFunc("/api/intakes/runs/", runs.ServeRun)
 	router.HandleFunc("/api/intakes/", intakeHandler.DeleteIntake)
 	return cors(settings.CORSOrigins, router)
+}
+
+func readinessHandler(ready func() bool) http.HandlerFunc {
+	return func(responseWriter http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet {
+			responseWriter.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		responseWriter.Header().Set("Content-Type", "application/json")
+		if ready != nil && ready() {
+			responseWriter.WriteHeader(http.StatusNoContent)
+			return
+		}
+		responseWriter.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(responseWriter, `{"ready":false}`)
+	}
 }
 
 // analyzeRoute audits each phase of /api/intakes/analyze under its own kind:

@@ -134,7 +134,7 @@ export default function App() {
           </div>
         </header>}
 
-        <section className="mx-auto w-full max-w-[1320px] overflow-x-hidden px-[clamp(16px,4vw,56px)] pb-14 pt-8">
+        <section className="mx-auto w-full max-w-[1320px] overflow-x-clip px-[clamp(16px,4vw,56px)] pb-14 pt-8">
           {caseList.error && (
             <p className="mb-5 mt-0 rounded-lg border border-danger bg-danger-soft p-3 text-sm font-semibold text-danger" role="alert">{caseList.error}</p>
           )}

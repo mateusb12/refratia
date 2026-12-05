@@ -5,7 +5,17 @@ RUN apk add --no-cache \
     tesseract-ocr \
     tesseract-ocr-data-eng
 
+# Same as the production Dockerfile: without it every tesseract call spawns one
+# OpenMP thread per core, parallel inspects oversubscribe the CPU and OCR hits
+# its 30 s timeout.
+ENV OMP_THREAD_LIMIT=1
+
 WORKDIR /src
+
+# Keep the module cache in the image so recreating the dev container does not
+# download the entire dependency graph before the server can start.
+COPY go.mod go.sum ./
+RUN go mod download
 
 COPY dev-server.sh /usr/local/bin/refratia-dev-server
 RUN chmod +x /usr/local/bin/refratia-dev-server

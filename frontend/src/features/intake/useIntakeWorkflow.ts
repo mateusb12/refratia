@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { completeElsewhere } from './examProtocol'
 import { API_URL, ApiError, isNdjson, readJson, readNdjson, request } from '../../shared/api'
 import type { SavedCase } from '../../shared/cases'
 import { classifyFilename } from '../../shared/contracts/examCatalog'
@@ -38,9 +39,10 @@ const localInspection = ({ file, sha256 }: IntakeFile): IntakeInspection =>
 
 // Recognized by the server (content, then canonical filename) > free-form filename > first candidate with a positive
 // score. The server reads only canonical names, so the free-form filename stays a signal of its own.
-function suggestedClassification(item: IntakeInspection): IntakeClassification {
+// taken: exams the other files already cover for both eyes, skipped among the content candidates.
+function suggestedClassification(item: IntakeInspection, taken: (exam: string) => boolean = () => false): IntakeClassification {
   const fromName = classifyFilename(item.filename)
-  const suggestion = item.candidates.find((candidate) => candidate.score > 0)
+  const suggestion = item.candidates.find((candidate) => candidate.score > 0 && !taken(candidate.examType))
   return {
     sha256: item.sha256,
     examType: item.recognizedExamType || fromName?.examType || suggestion?.examType || '',
@@ -56,6 +58,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
   const [reviewPreviews, setReviewPreviews] = useState<Record<string, string>>({})
   const [serverInspections, setServerInspections] = useState<Record<string, IntakeInspection>>({})
   const [inspectionLoading, setInspectionLoading] = useState(false)
+  const [inspectedCount, setInspectedCount] = useState(0)
   const [inspectionError, setInspectionError] = useState('')
   // Only what the operator chose; everything else follows the inspection suggestion.
   const [chosenClassifications, setChosenClassifications] = useState<Record<string, IntakeClassification>>({})
@@ -89,11 +92,17 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
   const identityComplete = !identityTyped || (identity.fullName.trim() !== '' && /^\d{4}-\d{2}-\d{2}$/.test(identity.birthDate))
 
   const inspections = Object.fromEntries(files.map((file) => [file.sha256, serverInspections[file.sha256] ?? localInspection(file)]))
-  const classifications = Object.fromEntries(files.map(({ sha256 }) => [sha256, chosenClassifications[sha256] ?? suggestedClassification(inspections[sha256])]))
+  // Two passes: the operator's choice, the server's recognition and the filename are firm; a content guess then skips exams the firm ones already complete.
+  const firm = Object.fromEntries(files.map(({ sha256 }) => [sha256, chosenClassifications[sha256] ?? suggestedClassification(inspections[sha256], () => true)]))
+  const classifications = Object.fromEntries(files.map(({ sha256 }) => [sha256, firm[sha256].examType
+    ? firm[sha256]
+    : suggestedClassification(inspections[sha256], (exam) => completeElsewhere(firm, sha256, exam))]))
   const completeClassifications = Object.values(classifications).filter(isComplete)
   const classificationComplete = files.length > 0 && completeClassifications.length === files.length
   // String key: the server re-sends identical classifications after inspecting the PDFs; that must not restart the OCR or the checkpoint lookup.
   const classificationsKey = JSON.stringify(completeClassifications)
+  // The identity read only needs the EyeSuite files; waiting for every file left it idle while any other was unclassified.
+  const biometryKey = JSON.stringify(completeClassifications.filter((item) => item.examType === 'iol_calculation'))
 
   useEffect(() => {
     if (!API_URL) return
@@ -111,29 +120,44 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
 
   // The server also reads PDF content, which can take a while: the filename classification shows meanwhile.
   useEffect(() => {
-    if (!files.length || !API_URL) return
+    if (!files.length || !API_URL) {
+      setInspectionLoading(false)
+      return
+    }
     const controller = new AbortController()
-    const body = new FormData()
-    files.forEach(({ file }) => body.append('files', file))
     setInspectionLoading(true)
     setInspectionError('')
-    request<{ files: IntakeInspection[] }>('/api/intakes/inspect', { method: 'POST', body, signal: controller.signal }, 'Não foi possível inspecionar os arquivos')
-      .then((payload) => setServerInspections((current) => ({ ...current, ...Object.fromEntries(payload.files.map((item) => [item.sha256, item])) })))
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return
-        setInspectionError(error instanceof Error ? error.message : 'Falha na inspeção.')
-      })
-      .finally(() => setInspectionLoading(false))
+    setInspectedCount(0)
+    // One request per file so the button can count X/N; 3 at a time, like the backend's inspectWorkers.
+    let next = 0
+    const inspectNext = async (): Promise<void> => {
+      while (next < files.length && !controller.signal.aborted) {
+        const body = new FormData()
+        body.append('files', files[next++].file)
+        try {
+          const payload = await request<{ files: IntakeInspection[] }>('/api/intakes/inspect', { method: 'POST', body, signal: controller.signal }, 'Não foi possível inspecionar os arquivos')
+          setServerInspections((current) => ({ ...current, ...Object.fromEntries(payload.files.map((item) => [item.sha256, item])) }))
+        } catch (error: unknown) {
+          if (controller.signal.aborted) return
+          setInspectionError(error instanceof Error ? error.message : 'Falha na inspeção.')
+        }
+        if (!controller.signal.aborted) setInspectedCount((count) => count + 1)
+      }
+    }
+    void Promise.all([inspectNext(), inspectNext(), inspectNext()]).then(() => {
+      if (!controller.signal.aborted) setInspectionLoading(false)
+    })
     return () => controller.abort()
   }, [files])
 
   useEffect(() => {
-    if (engine !== 'claude' || !claudeStatus?.available || !classificationComplete || !API_URL) return
+    if (engine !== 'claude' || !claudeStatus?.available || biometryKey === '[]' || !API_URL) return
     const controller = new AbortController()
     const body = new FormData()
-    files.forEach(({ file }) => body.append('files', file))
+    const biometry = new Set((JSON.parse(biometryKey) as IntakeClassification[]).map((item) => item.sha256))
+    files.filter(({ sha256 }) => biometry.has(sha256)).forEach(({ file }) => body.append('files', file))
     body.append('engine', 'claude')
-    body.append('classifications', classificationsKey)
+    body.append('classifications', biometryKey)
     setIdentityStatus('reading')
     setIdentityError('')
     request<ClaudeIdentityResponse>('/api/intakes/analyze?phase=identity', { method: 'POST', body, signal: controller.signal }, 'Falha na leitura local da identidade')
@@ -150,7 +174,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
         setIdentityError(error instanceof Error ? error.message : 'Falha na leitura local da identidade.')
       })
     return () => controller.abort()
-  }, [engine, claudeStatus?.available, files, classificationsKey, classificationComplete])
+  }, [engine, claudeStatus?.available, files, biometryKey])
 
   function goToStep(next: IntakeStep) {
     setStep(next)
@@ -322,7 +346,6 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
         if (!result?.token || !Array.isArray(result.files)) throw new Error('Não foi possível gerar a conferência de anonimização.')
         setAnonymizationPreview(result)
         setProgress((current) => ({ ...current, percent: 100, stage: 'anonymization_review', message: 'Anonimização pronta para conferência' }))
-        setMessage('Confira todos os documentos anonimizados. O Claude Vision só será chamado após sua confirmação.')
       } catch (error) {
         setMessage(error instanceof Error ? error.message : 'Não foi possível anonimizar os documentos.')
       } finally {
@@ -447,6 +470,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     files,
     inspections,
     inspectionLoading,
+    inspectedCount,
     inspectionError,
     classifications,
     classificationComplete,

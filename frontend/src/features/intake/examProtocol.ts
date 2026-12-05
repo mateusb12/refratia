@@ -14,5 +14,9 @@ export function isExamComplete(items: ClassifiedItem[], exam: ExamKey) {
   return eyes.has('AO') || (eyes.has('OD') && eyes.has('OS'))
 }
 
+/** An exam the OTHER files already cover for both eyes: the file at sha256 can't be that exam too. */
+export const completeElsewhere = (classifications: Record<string, { examType: string; eye: Eye | '' }>, sha256: string, exam: string) =>
+  isExamComplete(Object.entries(classifications).filter(([key]) => key !== sha256).map(([, item]) => item), exam as ExamKey)
+
 /** The EyeSuite optical biometry is the one required exam the backend refuses to analyze without. */
 export const hasCompleteOpticalBiometry = (items: ClassifiedItem[]) => isExamComplete(items, 'iol_calculation')

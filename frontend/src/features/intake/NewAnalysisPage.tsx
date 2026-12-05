@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import clsx from 'clsx'
 import { Check, Database, ScanText, Sparkles, UploadCloud } from 'lucide-react'
 import { formatCaseSavedTime, type SavedCase } from '../../shared/cases'
@@ -13,6 +14,8 @@ import { IntakeAnalysisSummary, IntakeDocumentsDebug, PatientChangePreview } fro
 import { intakeSteps, isStepAfter, type IntakeStep, useIntakeWorkflow } from './useIntakeWorkflow'
 import { formatDateLong } from '../../shared/date'
 import { formatFileSize } from '../../shared/format'
+import { API_URL } from '../../shared/api'
+import Tooltip from '../../shared/Tooltip'
 import { MAX_UPLOAD_MB, UPLOAD_ACCEPT } from '../../shared/upload'
 
 const stepText: Record<IntakeStep, { title: string; description: string }> = {
@@ -80,6 +83,27 @@ export default function NewAnalysisPage({
   onOpenCase: (caseId: string) => void
 }) {
   const intake = useIntakeWorkflow(onCaseConfirmed)
+  const [backendReady, setBackendReady] = useState(!API_URL)
+
+  useEffect(() => {
+    if (!API_URL) return
+    let cancelled = false
+    let timer: number | undefined
+    const checkReadiness = async () => {
+      try {
+        const response = await fetch(`${API_URL}/ready`, { cache: 'no-store' })
+        if (!cancelled) setBackendReady(response.ok)
+      } catch {
+        if (!cancelled) setBackendReady(false)
+      }
+      if (!cancelled) timer = window.setTimeout(checkReadiness, 1000)
+    }
+    void checkReadiness()
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [])
   const {
     busy, files, preview, engine, claudeStatus, anonymizationPreview, reachedStep, message, identityReview,
     checkpointBusy, checkpointError, checkpointStates, classificationComplete, processFiles, forceReprocess,
@@ -115,6 +139,24 @@ export default function NewAnalysisPage({
   const opticalBiometryComplete = hasCompleteOpticalBiometry(Object.values(intake.classifications))
     || hasCompleteOpticalBiometry(rawFiles.map((file) => classifyFilename(file.name)))
 
+  // First thing keeping "Analisar arquivos" disabled; shown as the button's tooltip.
+  const blockedReason = !backendReady
+    ? 'Aguarde o módulo de OCR terminar de inicializar.'
+    : beforeClassify
+    ? !opticalBiometryComplete ? 'Biometria óptica (EyeSuite) obrigatória: envie AO ou os arquivos OD e OS.' : ''
+    : busy ? ''
+    : intake.inspectionLoading ? 'Aguarde a leitura dos arquivos terminar.'
+    : checkpointBusy ? 'Aguarde a verificação do histórico dos arquivos.'
+    : !classificationComplete ? 'Confirme o tipo e o olho de todos os arquivos.'
+    : !opticalBiometryComplete ? 'Biometria óptica (EyeSuite) obrigatória: envie AO ou os arquivos OD e OS.'
+    : claudeSelected && !claudeStatus?.available ? `Claude Vision indisponível: ${claudeStatus?.reason ?? 'verificando configuração do backend'}.`
+    : claudeSelected && identityStatus === 'reading' ? 'Aguarde a leitura local da identidade no EyeSuite.'
+    : claudeSelected && !identityComplete ? 'Preencha nome e data de nascimento juntos, ou deixe ambos vazios.'
+    : ''
+
+  // Skeleton until the local EyeSuite read finishes, including while it waits for classification to start it.
+  const identityPending = identityStatus === 'reading' || (identityStatus === 'idle' && intake.inspectionLoading)
+
   const engineLabel = claudeSelected
     ? `Claude Vision — Demonstração${claudeStatus?.mode === 'fixture' ? ' (resposta gravada, sem chamada à API)' : claudeStatus?.model ? ` (${claudeStatus.model})` : ''}`
     : 'OCR atual (Tesseract)'
@@ -126,11 +168,11 @@ export default function NewAnalysisPage({
                 <h2 className="mb-0 mt-1 font-display text-xl">
                   {!beforeClassify ? 'Confirme os dados dos arquivos' : 'Envie os arquivos do paciente'}
                 </h2>
-                <p className="mb-0 mt-1.5 text-sm leading-relaxed text-text-secondary">
-                  {!beforeClassify
-                    ? 'Revise o tipo e o olho de cada arquivo antes de iniciar a análise.'
-                    : 'Após a análise, o sistema identifica o paciente e mostra exatamente o que será criado, adicionado ou alterado antes da confirmação.'}
-                </p>
+                {beforeClassify && (
+                  <p className="mb-0 mt-1.5 text-sm leading-relaxed text-text-secondary">
+                    Após a análise, o sistema identifica o paciente e mostra exatamente o que será criado, adicionado ou alterado antes da confirmação.
+                  </p>
+                )}
                 <div className="mt-5 rounded-xl border border-border bg-surface/60 p-4">
                   <div className="flex items-center justify-between gap-3">
                     <div>
@@ -150,20 +192,22 @@ export default function NewAnalysisPage({
                   />
                 </div>
                 {beforeClassify && <label
-                  className="mt-5 flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-primary/40 bg-surface p-8 text-center hover:border-primary max-[580px]:p-6"
+                  className={clsx('mt-5 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-primary/40 bg-surface p-8 text-center max-[580px]:p-6', backendReady ? 'cursor-pointer hover:border-primary' : 'cursor-not-allowed opacity-60')}
                   onDragOver={(event) => event.preventDefault()}
                   onDrop={(event) => {
                     event.preventDefault()
-                    void selectFiles(Array.from(event.dataTransfer.files))
+                    if (backendReady) void selectFiles(Array.from(event.dataTransfer.files))
                   }}
                 >
                   <UploadCloud className="text-primary" size={30} />
                   <strong className="mt-3 text-sm">Arraste os arquivos aqui ou clique para selecionar</strong>
+                  {!backendReady && <span className="mt-2 text-xs font-semibold text-warning">Inicializando o módulo de OCR…</span>}
                   <span className="mt-1 text-xs text-text-muted">PDF, DOC, DOCX, XLS, XLSX, JPG e PNG · até {MAX_UPLOAD_MB} MB por arquivo</span>
                   <input
                     accept={UPLOAD_ACCEPT}
                     className="sr-only"
                     multiple
+                    disabled={!backendReady}
                     onChange={(event) => { void selectFiles(Array.from(event.target.files ?? [])) }}
                     type="file"
                   />
@@ -185,16 +229,8 @@ export default function NewAnalysisPage({
                           </button>
                         )}
 
-                        {!pastClassify && <PrimaryButton
-                          disabled={
-                            beforeClassify
-                              ? !opticalBiometryComplete
-                              : busy ||
-                                checkpointBusy ||
-                                !classificationComplete ||
-                                !opticalBiometryComplete ||
-                                (claudeSelected && (!claudeStatus?.available || !identityComplete || identityStatus === 'reading'))
-                          }
+                        {!pastClassify && <Tooltip text={blockedReason}><PrimaryButton
+                          disabled={busy || blockedReason !== ''}
                           onClick={() => {
                             if (beforeClassify) goToStep('classify')
                             else void analyze()
@@ -204,12 +240,14 @@ export default function NewAnalysisPage({
                             ? 'Próxima etapa'
                             : busy
                             ? 'Analisando…'
+                            : intake.inspectionLoading
+                              ? `Lendo arquivos ${intake.inspectedCount}/${files.length}…`
                             : checkpointBusy
                               ? 'Verificando arquivos…'
                               : forceReprocess
                                 ? 'Reprocessar arquivos'
                                 : 'Analisar arquivos'}
-                        </PrimaryButton>}
+                        </PrimaryButton></Tooltip>}
                       </div>
                     </div>
                     {workflowStep === 'classify' && (
@@ -246,33 +284,43 @@ export default function NewAnalysisPage({
                       )}
                       {claudeSelected && (
                         <div className="mt-3 grid gap-3">
-                          <p className="m-0 text-xs text-text-secondary">
-                            O backend anonimiza os documentos localmente e só envia ao Claude PDFs rasterizados que passarem pela verificação; em caso de dúvida, a análise é bloqueada.
-                            {claudeStatus?.mode === 'fixture' && ' Modo fixture: a resposta gravada do Claude é reproduzida sem chamar a API.'}
-                          </p>
-                          <div className="flex items-center justify-between gap-3">
-                            <p className="m-0 text-xs text-text-secondary">
-                              Identificação do paciente ({identityStatus === 'reading'
-                                ? 'lendo o EyeSuite original por OCR local…'
-                                : identityStatus === 'read'
-                                  ? 'lida do EyeSuite original por OCR local'
-                                  : identityStatus === 'failed'
-                                    ? 'OCR local não leu o EyeSuite; preencha ou deixe vazio'
-                                    : 'lida localmente do EyeSuite'}; nunca é enviada ao Claude):
-                            </p>
-                            {identityLocked && (
-                              <button className="rounded-lg border border-border px-3 py-1 text-xs font-semibold" onClick={unlockIdentity} type="button">
-                                Editar
-                              </button>
-                            )}
-                          </div>
+                          {identityLocked && (
+                            <button className="justify-self-end rounded-lg border border-border px-3 py-1 text-xs font-semibold" onClick={unlockIdentity} type="button">
+                              Editar
+                            </button>
+                          )}
                           {identityStatus === 'failed' && identityError && (
                             <p className="m-0 text-xs text-warning" role="status">{identityError}</p>
                           )}
+                          {(() => {
+                            // Step 3 readiness: every file read and classified, plus the identity. A file left without type/eye stalls it in red.
+                            const classifiedCount = Object.values(intake.classifications).filter((item) => item.examType && item.eye).length
+                            const unclassified = files.length - classifiedCount
+                            const identityDone = identity.fullName.trim() !== '' && identity.birthDate !== ''
+                            const filesDone = intake.inspectionLoading ? intake.inspectedCount : classifiedCount
+                            const percent = Math.round((100 * (filesDone + (identityDone ? 1 : 0))) / (files.length + 1))
+                            const failed = (!intake.inspectionLoading && unclassified > 0) || (identityStatus === 'failed' && !identityDone)
+                            if (percent >= 100 && !failed) return null
+                            const label = !intake.inspectionLoading && unclassified > 0 ? `${unclassified} arquivo(s) sem tipo ou olho: confira abaixo.`
+                              : identityStatus === 'failed' && !identityDone ? 'Nome e data de nascimento não lidos: preencha abaixo.'
+                              : intake.inspectionLoading ? `Lendo arquivos ${intake.inspectedCount}/${files.length}…`
+                              : 'Lendo nome e data de nascimento no EyeSuite…'
+                            return (
+                              <div>
+                                <div className={clsx('flex items-center justify-between text-xs', failed ? 'font-semibold text-danger' : 'text-text-secondary')}>
+                                  <span>{label}</span>
+                                  <span>{percent}%</span>
+                                </div>
+                                <div aria-label="Progresso da conferência dos dados" aria-valuemax={100} aria-valuemin={0} aria-valuenow={percent} className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-muted" role="progressbar">
+                                  <div className={clsx('h-full rounded-full transition-[width] duration-500', failed ? 'bg-danger' : 'bg-primary', identityStatus === 'reading' && !failed && 'animate-pulse')} style={{ width: `${percent}%` }} />
+                                </div>
+                              </div>
+                            )
+                          })()}
                           <div className="grid gap-3 sm:grid-cols-2">
                             <label className="grid gap-1 text-xs font-semibold">
                               Nome completo
-                              {identityStatus === 'reading' ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
+                              {identityPending ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
                                 className="rounded-lg border border-border bg-surface px-3 py-2 text-sm read-only:cursor-not-allowed read-only:opacity-70"
                                 onChange={(event) => setIdentity({ fullName: event.target.value })}
                                 readOnly={identityLocked}
@@ -281,7 +329,7 @@ export default function NewAnalysisPage({
                             </label>
                             <label className="grid gap-1 text-xs font-semibold">
                               Data de nascimento
-                              {identityStatus === 'reading' ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
+                              {identityPending ? <div aria-busy="true" aria-label="Lendo por OCR local" className="h-[38px] animate-pulse rounded-lg border border-border bg-surface-muted" /> : <input
                                 className="rounded-lg border border-border bg-surface px-3 py-2 text-sm read-only:cursor-not-allowed read-only:opacity-70"
                                 onChange={(event) => setIdentity({ birthDate: event.target.value })}
                                 readOnly={identityLocked}
@@ -294,7 +342,7 @@ export default function NewAnalysisPage({
                       )}
                     </fieldset>
                     )}
-                    {beforeClassify && <ExamProtocolChecklist files={rawFiles} />}
+                    {beforeClassify && <ExamProtocolChecklist classifications={intake.classifications} files={files} />}
 
                     {!pastClassify && !opticalBiometryComplete && (
                       <p className="mb-0 mt-3 rounded-lg border border-danger/30 bg-danger-soft p-3 text-sm font-semibold text-danger" role="alert">

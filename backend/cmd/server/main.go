@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"refratia/backend/src/app"
@@ -42,13 +43,11 @@ func main() {
 		panic(err)
 	}
 
-	// Load the OCR engines now, so the first upload does not pay for it.
+	// Load OCR asynchronously so the API and UI can open while the engine starts.
 	startup.Next("ocr_warmup")
-	if err := ocr.WarmUp(); err != nil {
-		panic(err)
-	}
 	startup.Next("routes")
-	routes := app.Routes(appDatabase.Gorm, store, settings)
+	var ocrReady atomic.Bool
+	routes := app.Routes(appDatabase.Gorm, store, settings, ocrReady.Load)
 	startup.End()
 	// What actually ran, so a profile is never ambiguous about the OCR path.
 	profiling.Start(context.Background(), "startup.info").
@@ -58,6 +57,14 @@ func main() {
 
 	address := ":" + settings.Port
 	fmt.Printf("Backend running on http://localhost%s\n", address)
+	go func() {
+		if err := ocr.WarmUp(); err != nil {
+			fmt.Fprintf(os.Stderr, "OCR warm-up failed: %v\n", err)
+			return
+		}
+		ocrReady.Store(true)
+		fmt.Println("OCR ready")
+	}()
 	if err := http.ListenAndServe(address, routes); err != nil {
 		panic(err)
 	}

@@ -8,9 +8,11 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"log"
 	"strings"
 	"time"
 
+	"refratia/backend/src/features/examParsers/pentacam"
 	specularmicroscopy "refratia/backend/src/features/examParsers/specularmicroscopy"
 	"refratia/backend/src/shared/examtype"
 	pdfutil "refratia/backend/src/shared/pdf"
@@ -77,11 +79,11 @@ func InspectFile(
 
 		// O tipo vem do conteúdo impresso (título do aparelho), não da
 		// contagem de páginas nem do nome do arquivo.
-		if examType, contentEye, _ := ClassifyContentEye(
-			ctx,
-			file.ContentType,
-			file.Data,
-		); examType != "" {
+		examType, contentEye, contentErr := ClassifyContentEye(ctx, file.ContentType, file.Data)
+		if contentErr != nil {
+			log.Printf("classification: content of %.8s unreadable: %v", file.SHA256, contentErr)
+		}
+		if examType != "" {
 			item.Candidates = append(
 				item.Candidates,
 				ExamCandidate{
@@ -96,6 +98,13 @@ func InspectFile(
 				item.FilenameConflict = item.RecognizedExamType != ""
 				item.RecognizedExamType = examType
 				item.RecognizedEye = ""
+			}
+			// A Pentacam prints its eye; the filename's may be missing or
+			// unreadable (a misspelt "PENTACAN OD" yields no eye at all).
+			if examType == examtype.Pentacam {
+				if contentEye, contentErr = pentacam.DetectEye(ctx, file.Data); contentErr != nil {
+					log.Printf("classification: Pentacam eye of %.8s unreadable: %v", file.SHA256, contentErr)
+				}
 			}
 			if contentEye != "" {
 				item.RecognizedEye = contentEye

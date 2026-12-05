@@ -100,9 +100,6 @@ export default function IntakeProcessingProgress({
           </span>
         </div>
 
-        <p className="mb-0 mt-2 text-[11px] text-text-muted">
-          Progresso geral informado pelo backend em tempo real.
-        </p>
       </div>
 
       <div className="my-4 border-t border-primary-border/60" />
@@ -113,9 +110,6 @@ export default function IntakeProcessingProgress({
             Processamento por arquivo
           </strong>
 
-          <span className="mt-1 block text-[11px] text-text-muted">
-            Cada exame avança pelas etapas reais do parser.
-          </span>
         </div>
 
         <span className="rounded-full border border-border bg-surface px-3 py-1 text-[10px] font-bold text-text-secondary">
