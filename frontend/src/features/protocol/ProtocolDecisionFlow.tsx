@@ -1,7 +1,7 @@
 import clsx from 'clsx'
 import { Check } from 'lucide-react'
 import { Eyebrow, StatusBadge } from '../../shared/ui'
-import { CONDUTA, ENDOTHELIAL_MIN_CELLS_MM2, EXAM_WINDOW_MONTHS, FLOW_B, FLOW_B_RANGES, LASER, signed, TORIC_MIN_ASTIGMATISM_D, coma4mm, evaluateProtocol, type EyeDecision, type Tone } from '../protocol/protocolDecision'
+import { CONDUTA, ENDOTHELIAL_MIN_CELLS_MM2, EXAM_WINDOW_MONTHS, FLOW_B, FLOW_B_RANGES, LASER, signed, TORIC_MIN_ASTIGMATISM_D, coma4mm, evaluateProtocol, type EyeDecision, type Step, type Tone } from '../protocol/protocolDecision'
 import { FLOW_B_MIN_AGE, FLOW_C_MIN_AGE, MIN_PROTOCOL_AGE } from './clinicalFlow'
 import { examEye, fieldNumber, fieldValue } from '../../shared/contracts/exam-contracts'
 import { eyeLabel } from '../../shared/contracts/examCatalog'
@@ -129,21 +129,25 @@ function KeratoconusCard({ eyes, keratoconus, next }: { eyes: KeratoconusEye[]; 
 
       <div className="mt-4 grid grid-cols-2 gap-4 max-[640px]:grid-cols-1">
         <div
-          className="min-h-[120px] rounded-xl border border-border bg-surface-muted p-4"
+          className={clsx('min-h-[120px] rounded-xl border p-4', tkcStatus === 'classified' ? 'border-danger/50 bg-danger-soft' : 'border-border bg-surface-muted')}
           title="Regra 2.1: TKC classificado encerra a cascata."
         >
-          <strong className="block text-sm text-text-secondary">Sim</strong>
+          <span className={clsx('flex items-center gap-1 text-sm font-bold', tkcStatus === 'classified' ? 'text-danger' : 'text-text-secondary')}>
+            {tkcStatus === 'classified' ? <><Check size={14} /> Sim · rota escolhida</> : 'Sim'}
+          </span>
           <p className="mb-0 mt-2 text-sm leading-relaxed text-text-secondary">
             Cascata encerrada (regra 2.1); encaminhar a especialista em córnea.
           </p>
         </div>
 
-        <div className={clsx('min-h-[120px] rounded-xl border p-4', tkcStatus === 'not_classified' ? 'border-success/40 bg-success-soft' : 'border-border bg-surface-muted')}>
+        <div className={clsx('min-h-[120px] rounded-xl border p-4', tkcStatus === 'not_classified' ? 'border-success/40 bg-success-soft' : 'border-border bg-surface-muted')} data-testid="tkc-no-branch">
           <span className={clsx('flex items-center gap-1 text-sm font-bold', tkcStatus === 'not_classified' ? 'text-success' : 'text-text-secondary')}>
-            {tkcStatus === 'not_classified' ? <><Check size={14} /> Não · rota escolhida</> : tkcStatus === 'unknown' ? 'Indeterminado — TKC não lido' : 'Não'}
+            {tkcStatus === 'not_classified' ? <><Check size={14} /> Não · rota escolhida</> : 'Não'}
           </span>
-          <p className="mb-0 mt-2 text-base font-semibold text-text-primary">
-            {next}
+          <p className={clsx('mb-0 mt-2 font-semibold', tkcStatus === 'unknown' ? 'text-sm text-warning' : 'text-base text-text-primary')}>
+            {tkcStatus === 'unknown'
+              ? `Não confirmado: TKC não lido no ${eyes.filter(({ eye }) => keratoconus.eyes[eye] === 'unknown').map(({ eye }) => eyeLabel(eye)).join(' e ')}. Rastreio incompleto — as etapas seguintes não foram avaliadas.`
+              : next}
           </p>
         </div>
       </div>
@@ -294,13 +298,13 @@ function FlowBTree({ eyes }: { eyes: { eye: 'OD' | 'OS'; evaluated: EyeDecision 
                 }
                 const se = trace.refraction.se
                 return (
-                  <div className="rounded-xl border border-success/40 bg-success-soft/30 p-4" data-testid={`faixa-${eye}`} key={eye}>
+                  <div className={clsx('rounded-xl border p-4', toneSoftCard[evaluated.tone])} data-testid={`faixa-${eye}`} key={eye}>
                     <span className="text-xs font-bold tracking-[0.12em] text-text-secondary">{eyeLabel(eye)}</span>
                     <div className="mt-3 grid gap-4">
                       <RangeBar label="SE · Presbyond" rule={trace.range.presbyond ? 'dentro' : 'fora'} value={se} bands={FLOW_B_RANGES.presbyond} min={-10} max={7} ok={trace.range.presbyond} unit="D" />
                       <RangeBar label="SE · Custom-Q/PresbyLASIK" rule={trace.range.customQ ? 'dentro' : 'fora'} value={se} bands={FLOW_B_RANGES.customQ} min={-10} max={7} ok={trace.range.customQ} unit="D" />
                     </div>
-                    <div className="mt-4 rounded-lg bg-success-soft px-3 py-2 text-xs font-semibold text-success">{evaluated.conduta}</div>
+                    <div className={clsx('mt-4 rounded-lg px-3 py-2 text-xs font-semibold', toneChip[evaluated.tone])}>{evaluated.conduta}</div>
                   </div>
                 )
               })}
@@ -322,11 +326,167 @@ function FlowBTree({ eyes }: { eyes: { eye: 'OD' | 'OS'; evaluated: EyeDecision 
   )
 }
 
+/** Checkpoints of each flow that rule 2.1 leaves unevaluated (drawn struck-through so the stop is visible). */
+const SKIPPED_BY_RULE_21: Record<'A' | 'B' | 'C' | 'none', string[]> = {
+  A: ['Faixa dióptrica', 'LASIK e PRK (LER, PTA, K_final)', 'Lente fácica', 'Anel estromal + PRK'],
+  B: [`Refração na janela de ${EXAM_WINDOW_MONTHS} meses`, 'Córnea apta? (LER, PTA, K_final)', 'Saída 1 — faixa refracional (Presbyond, Custom-Q/PresbyLASIK)', 'Saída 2 — ambulatório do cirurgião'],
+  C: ['Ponto de corte endotelial', 'Toricidade da LIO (astigmatismo da biometria)'],
+  none: ['Escolha do fluxo pela idade (idade não determinada)'],
+}
+
+/** Rule 2.1 fired: trigger → cascade terminated → final disposition, drawn from decision.rule21 and the eyes' conduta. */
+function Rule21Path({ decision }: { decision: ReturnType<typeof evaluateProtocol> }) {
+  const flowKey = decision.flow === 'A' || decision.flow === 'B' || decision.flow === 'C' ? decision.flow : 'none'
+  const untriggered = (['OD', 'OS'] as const).filter((eye) => !decision.rule21.some((t) => t.eye === eye))
+  return (
+    <div data-testid="rule21-path">
+      <FlowConnector variant="from-left" className="mx-auto max-w-[760px]" />
+      <article className="mx-auto max-w-[760px] rounded-xl border border-danger/50 bg-danger-soft p-4">
+        <span className="text-xs font-bold tracking-[0.12em] text-danger">REGRA 2.1 DISPARADA · REGRA GLOBAL</span>
+        <h3 className="mb-0 mt-1 text-base font-bold">TKC classificado no Pentacam</h3>
+        <p className="mb-0 mt-1 text-xs text-text-secondary">Regra: TKC “Poss.” ou KC1 a KC4 em qualquer olho encerra a cascata do paciente inteiro, em qualquer fluxo.</p>
+        <ul className="mb-0 mt-3 grid list-none gap-2 p-0 text-sm">
+          {decision.rule21.map(({ eye, tkc }) => (
+            <li className="rounded-lg border border-danger/40 bg-surface px-3 py-2" data-testid={`rule21-trigger-${eye}`} key={eye}>
+              <strong>{eyeLabel(eye)}</strong> · TKC impresso: <strong className="text-danger">{tkc}</strong>
+            </li>
+          ))}
+        </ul>
+      </article>
+
+      <FlowConnector variant="straight" />
+      <article className="mx-auto max-w-[760px] rounded-xl border border-border bg-surface-muted p-4">
+        <span className="text-xs font-bold tracking-[0.12em] text-text-secondary">CASCATA ENCERRADA · AMBOS OS OLHOS</span>
+        <p className="mb-0 mt-2 text-sm leading-relaxed text-text-primary">
+          A regra 2.1 vem antes de qualquer checkpoint do fluxo{decision.flow && decision.flow !== 'out_of_scope' ? ` ${decision.flow}` : ''}. Por isso as etapas abaixo não foram avaliadas
+          {untriggered.length > 0 && <> — nem no {untriggered.map(eyeLabel).join(' e ')}, sem TKC classificado</>}.
+        </p>
+        <ul className="mb-0 mt-3 grid list-none gap-1 p-0 text-xs text-text-muted" data-testid="rule21-skipped">
+          {SKIPPED_BY_RULE_21[flowKey].map((step) => (
+            <li key={step}><span className="line-through">{step}</span> · não avaliado</li>
+          ))}
+        </ul>
+      </article>
+
+      <FlowConnector variant="straight" />
+      <article className="mx-auto max-w-[760px] rounded-xl border border-warning/50 bg-warning-soft p-4">
+        <span className="text-xs font-bold tracking-[0.12em] text-warning">DISPOSIÇÃO FINAL DO PROTOCOLO · AO</span>
+        <div className="mt-3 grid grid-cols-2 gap-3 max-[580px]:grid-cols-1">
+          {(['OD', 'OS'] as const).map((eye) => (
+            <div className="rounded-lg border border-warning/40 bg-surface px-3 py-2 text-sm" key={eye}>
+              <span className="text-xs font-bold text-text-secondary">{eyeLabel(eye)}</span>
+              <strong className="mt-1 block text-text-primary">{decision.eyes[eye].conduta}</strong>
+            </div>
+          ))}
+        </div>
+        <p className="mb-0 mt-3 text-xs leading-relaxed text-text-secondary">
+          Disposição do protocolo, não diagnóstico definitivo nem indicação cirúrgica: o TKC é exibido como impresso pelo Pentacam; a confirmação diagnóstica e a conduta ficam com o especialista em córnea. Nenhuma cirurgia é indicada automaticamente.
+        </p>
+      </article>
+    </div>
+  )
+}
+
 const toneCard: Record<Tone, string> = {
   green: 'border-success/40 bg-success-soft',
   yellow: 'border-warning/50 bg-warning-soft',
   red: 'border-danger/50 bg-danger-soft',
   gray: 'border-border bg-surface-muted',
+}
+const toneSoftCard: Record<Tone, string> = {
+  green: 'border-success/40 bg-success-soft/30',
+  yellow: 'border-warning/50 bg-warning-soft/30',
+  red: 'border-danger/50 bg-danger-soft/30',
+  gray: 'border-border bg-surface-muted',
+}
+const toneChip: Record<Tone, string> = {
+  green: 'bg-success-soft text-success',
+  yellow: 'bg-warning-soft text-warning',
+  red: 'bg-danger-soft text-danger',
+  gray: 'bg-surface text-text-secondary',
+}
+
+/** Fluxo A (§5) checkpoints, in cascade order; each eye's evaluator steps are placed under the checkpoint their rule names. */
+const FLOW_A_STAGES = [
+  { id: '1', title: 'Faixa dióptrica (Etapa 1)', match: /^Etapa 1\b/ },
+  { id: '4-5', title: 'LASIK e PRK — LER, PTA, K_final (Etapas 4/5)', match: /^Etapas? [45]\b(?!A)/ },
+  { id: '5A', title: 'Alerta de qualidade visual noturna (Etapa 5A)', match: /^Etapa 5A\b/ },
+  { id: '6', title: 'Lente fácica (Etapa 6)', match: /^Etapa 6\b/ },
+  { id: '7', title: 'Anel estromal + PRK (Etapa 7)', match: /^Etapa 7\b/ },
+]
+const outcomeCell: Record<Step['outcome'], { card: string; badge: 'success' | 'warning'; label: string }> = {
+  ok: { card: 'border-success/40 bg-success-soft/30', badge: 'success', label: 'Atende' },
+  info: { card: 'border-primary-border bg-surface', badge: 'success', label: 'Avaliado' },
+  warn: { card: 'border-warning/50 bg-warning-soft/30', badge: 'warning', label: 'Atende com alerta' },
+  fail: { card: 'border-danger/40 bg-danger-soft/30', badge: 'warning', label: 'Não atende' },
+  pending: { card: 'border-warning/50 bg-warning-soft/40', badge: 'warning', label: 'Exame pendente' },
+}
+
+/** Fluxo A drawn from the evaluator's own steps: evaluated, skipped (cascade went past it) and not reached (cascade ended before it), per eye. */
+function FlowATree({ eyes }: { eyes: { eye: 'OD' | 'OS'; evaluated: EyeDecision }[] }) {
+  const stageOf = (rule: string) => FLOW_A_STAGES.findIndex(({ match }) => match.test(rule))
+  const lastStage = Object.fromEntries(eyes.map(({ eye, evaluated }) => [eye, Math.max(-1, ...evaluated.steps.map((s) => stageOf(s.rule)))]))
+  return (
+    <div data-testid="flowA-tree">
+      {FLOW_A_STAGES.map((stage, index) => (
+        <div key={stage.id}>
+          <FlowConnector variant="straight" className="mx-auto max-w-[760px]" />
+          <DecisionNode title={stage.title} rule="Etapa do Fluxo A (seção 5), avaliada olho a olho com os dados do exame.">
+            <div className="mt-4 grid grid-cols-2 gap-3 max-[580px]:grid-cols-1">
+              {eyes.map(({ eye, evaluated }) => {
+                const steps = evaluated.steps.filter((s) => stageOf(s.rule) === index)
+                const last = lastStage[eye]
+                if (steps.length === 0) {
+                  const ended = evaluated.steps.at(-1)
+                  const state = index > last ? 'not_reached' : 'skipped'
+                  return (
+                    <div className="rounded-xl border border-border bg-surface-muted p-4 text-text-muted" data-state={state} data-testid={`flowA-${stage.id}-${eye}`} key={eye}>
+                      <span className="text-xs font-bold tracking-[0.12em] text-text-secondary">{eyeLabel(eye)}</span>
+                      <p className="mb-0 mt-3 text-sm font-semibold">
+                        {state === 'skipped'
+                          ? 'Não aplicada — a cascata deste olho seguiu sem esta etapa.'
+                          : ended?.outcome === 'pending'
+                            ? `Não avaliado — a cascata deste olho parou em ${FLOW_A_STAGES[last]?.title ?? 'etapa anterior'} (exame pendente).`
+                            : `Não avaliado — a conduta deste olho foi definida em ${FLOW_A_STAGES[last]?.title ?? 'etapa anterior'}.`}
+                      </p>
+                    </div>
+                  )
+                }
+                const worst = (['pending', 'fail', 'warn', 'ok', 'info'] as const).find((o) => steps.some((s) => s.outcome === o)) ?? 'info'
+                return (
+                  <div className={clsx('rounded-xl border p-4', outcomeCell[worst].card)} data-state={worst} data-testid={`flowA-${stage.id}-${eye}`} key={eye}>
+                    <div className="flex items-start justify-between gap-3">
+                      <span className="text-xs font-bold tracking-[0.12em] text-text-secondary">{eyeLabel(eye)}</span>
+                      <StatusBadge tone={outcomeCell[worst].badge}>{worst === 'ok' && <Check size={12} />} {outcomeCell[worst].label}</StatusBadge>
+                    </div>
+                    <ul className="mb-0 mt-3 grid list-none gap-2 p-0 text-xs leading-relaxed text-text-secondary">
+                      {steps.map((step, i) => (
+                        <li key={i}><strong className="text-text-primary">{step.rule}</strong> · {step.text}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )
+              })}
+            </div>
+          </DecisionNode>
+        </div>
+      ))}
+      <FlowConnector variant="straight" className="mx-auto max-w-[760px]" />
+      <article className="mx-auto max-w-[760px] rounded-xl border border-primary-border bg-surface p-4">
+        <span className="text-xs font-bold tracking-[0.12em] text-primary">RESULTADO DO FLUXO A · POR OLHO</span>
+        <div className="mt-3 grid grid-cols-2 gap-3 max-[580px]:grid-cols-1">
+          {eyes.map(({ eye, evaluated }) => (
+            <div className={clsx('rounded-lg px-3 py-2 text-sm font-semibold', toneChip[evaluated.tone])} data-testid={`flowA-result-${eye}`} key={eye}>
+              {eyeLabel(eye)} · {evaluated.conduta}
+            </div>
+          ))}
+        </div>
+        <p className="mb-0 mt-3 text-xs leading-relaxed text-text-secondary">
+          Esta tela ainda não emite as observações informativas de vias de laser duplas, registro de coma, PNS, Z40 e evidência do anel. Elas não alteram a conduta.
+        </p>
+      </article>
+    </div>
+  )
 }
 
 const P = 'pentacam_corneal_tomography'
@@ -359,19 +519,20 @@ export default function ProtocolDecisionFlow({ data }: { data: IntakeAnalysis })
   const { age, flow } = decision
   const flowNotice = flow === 'out_of_scope'
     ? `Fora do escopo do protocolo (menor de ${MIN_PROTOCOL_AGE} anos). Nenhum fluxo se aplica.`
-    : decision.state === 'keratoconus'
-      ? 'Regra 2.1: TKC classificado — cascata encerrada para o paciente inteiro, em qualquer fluxo; encaminhamento a especialista em córnea. Nenhuma cirurgia é indicada automaticamente.'
-      : decision.state === 'screening_incomplete' && (flow === 'A' || flow === 'B')
-        ? `TKC não lido em pelo menos um olho: o rastreio de ceratocone (regra 2.1) não foi concluído, e o protocolo não presume rastreio normal. A cascata do Fluxo ${flow} para aqui; nenhuma cirurgia é indicada até conferir a tela do Pentacam.`
-        : 'Idade não determinada: revise a identidade e a data do exame Pentacam. Nenhum fluxo foi escolhido.'
+    : decision.state === 'screening_incomplete' && (flow === 'A' || flow === 'B')
+      ? `TKC não lido em pelo menos um olho: o rastreio de ceratocone (regra 2.1) não foi concluído, e o protocolo não presume rastreio normal. A cascata do Fluxo ${flow} para aqui; nenhuma cirurgia é indicada até conferir a tela do Pentacam.`
+      : 'Idade não determinada: revise a identidade e a data do exame Pentacam. Nenhum fluxo foi escolhido.'
   const ageText = age === null ? 'Paciente com idade não informada' : `Paciente com ${age} anos`
   const keratoconus = decision.tkc
   const tkcStatus = keratoconus.status
 
   const hasEndothelialAlert = eyes.some(({ evaluated }) => evaluated.endothelium.status === 'condiciona_conduta')
   const hasEndothelialPending = eyes.some(({ endotheliumPending }) => endotheliumPending)
-  const hasToricNeed = eyes.some(({ evaluated }) => evaluated.toric === true)
-  const hasToricUnknown = eyes.some(({ evaluated }) => evaluated.toric === null)
+  // an eye pending at the endothelial checkpoint never reaches the toric one (its toric value is not used)
+  const toricEyes = eyes.filter(({ endotheliumPending }) => !endotheliumPending)
+  const hasToricNeed = toricEyes.some(({ evaluated }) => evaluated.toric === true)
+  const hasToricUnknown = toricEyes.some(({ evaluated }) => evaluated.toric === null)
+  const toricNo = toricEyes.length > 0 && !hasToricNeed && !hasToricUnknown
   const sent = (key: string) => Boolean((data.exams as Record<string, { source?: unknown[] } | undefined>)[key]?.source?.length)
   const ocrSent = sent('oct_retina')
   const retinographySent = sent('fundus_retinography')
@@ -454,29 +615,17 @@ export default function ProtocolDecisionFlow({ data }: { data: IntakeAnalysis })
           </article>
         </div>
 
-        {flow === 'B' && decision.state !== 'no_flow' && decision.state !== 'out_of_scope' && (
+        {flow !== 'C' && decision.state !== 'no_flow' && decision.state !== 'out_of_scope' && (
           <>
-            <FlowConnector variant="straight" />
-            <KeratoconusCard eyes={eyes} keratoconus={keratoconus} next="Seguir para a aptidão da córnea" />
-            {decision.state === 'evaluated' && <FlowBTree eyes={eyes} />}
+            <FlowConnector variant={flow === 'A' ? 'from-left' : 'straight'} />
+            <KeratoconusCard eyes={eyes} keratoconus={keratoconus} next={flow === 'B' ? 'Seguir para a aptidão da córnea' : flow === 'A' ? 'Seguir para a faixa dióptrica' : 'Seguir para o fluxo da idade'} />
+            {decision.state === 'evaluated' && (flow === 'A' ? <FlowATree eyes={eyes} /> : <FlowBTree eyes={eyes} />)}
+            {decision.state === 'keratoconus' && <Rule21Path decision={decision} />}
           </>
         )}
-        {flow === 'A' && decision.state === 'evaluated' && (
-          <div className="mx-auto mt-6 max-w-[760px] rounded-xl border border-primary-border bg-surface p-5" role="status">
-            <span className="text-xs font-bold tracking-[0.12em] text-primary">FLUXO {flow} · CASCATA AVALIADA POR OLHO</span>
-            <p className="mb-0 mt-2 text-sm leading-relaxed text-text-primary">
-              {flow === 'A'
-                ? 'Regra 2.1 não dispara. Etapas do Fluxo A (seção 5): faixa dióptrica → LASIK e PRK (LER, PTA, K_final) → alerta de qualidade visual noturna → lente fácica → anel estromal + PRK. Cada olho abaixo mostra o dado usado em cada etapa.'
-                : `Regra 2.1 não dispara. Fluxo B (seção 6): córnea apta pelos critérios de LER, PTA e K_final (com +${formatNumber(LASER.presbyAddD, { minimumFractionDigits: 2 })} D do alvo de perto) → faixa refracional de Presbyond e Custom-Q/PresbyLASIK; córnea não apta → ambulatório do cirurgião. Cada olho abaixo mostra o dado usado em cada etapa.`}
-            </p>
-            <p className="mb-0 mt-2 text-xs leading-relaxed text-text-secondary">
-              Esta tela ainda não emite as observações informativas de vias de laser duplas, registro de coma, PNS, Z40 e evidência do anel. Elas não alteram a conduta.
-            </p>
-          </div>
-        )}
-        {flow !== 'C' && decision.state !== 'evaluated' && (
+        {flow !== 'C' && decision.state !== 'evaluated' && decision.state !== 'keratoconus' && (
           <div className="mx-auto mt-6 max-w-[760px] rounded-xl border border-warning/50 bg-warning-soft p-5" role="status">
-            <span className="text-xs font-bold tracking-[0.12em] text-warning">{decision.state === 'keratoconus' ? 'REGRA 2.1' : 'SEM RECOMENDAÇÃO AUTOMÁTICA'}</span>
+            <span className="text-xs font-bold tracking-[0.12em] text-warning">SEM RECOMENDAÇÃO AUTOMÁTICA</span>
             <p className="mb-0 mt-2 text-sm leading-relaxed text-text-primary">{flowNotice}</p>
           </div>
         )}
@@ -708,7 +857,15 @@ export default function ProtocolDecisionFlow({ data }: { data: IntakeAnalysis })
           </p>
 
           <div className="mt-4 grid grid-cols-2 gap-3 max-[580px]:grid-cols-1">
-            {eyes.map(({ eye, astigmatism, astigmatismKnown, evaluated }) => {
+            {eyes.map(({ eye, astigmatism, astigmatismKnown, endotheliumPending, evaluated }) => {
+              if (endotheliumPending) {
+                return (
+                  <div className="rounded-xl border border-border bg-surface-muted p-4 text-text-muted" data-state="not_reached" data-testid={`astigmatism-${eye}`} key={eye}>
+                    <span className="text-xs font-bold tracking-[0.12em] text-text-secondary">{eyeLabel(eye)}</span>
+                    <p className="mb-0 mt-3 text-sm font-semibold">Não avaliado — a cascata deste olho parou na avaliação endotelial (exame pendente).</p>
+                  </div>
+                )
+              }
               if (!astigmatismKnown) {
                 return (
                   <div className="rounded-xl border border-warning/50 bg-warning-soft/40 p-4" data-testid={`astigmatism-${eye}`} key={eye}>
@@ -855,6 +1012,8 @@ export default function ProtocolDecisionFlow({ data }: { data: IntakeAnalysis })
 
           <div className="mt-4 grid grid-cols-2 gap-3 max-[580px]:grid-cols-1">
             <div
+              data-chosen={hasToricNeed}
+              data-testid="toric-branch-yes"
               className={clsx(
                 'min-h-[112px] rounded-lg border p-3 text-xs',
                 hasToricNeed
@@ -883,9 +1042,11 @@ export default function ProtocolDecisionFlow({ data }: { data: IntakeAnalysis })
             </div>
 
             <div
+              data-chosen={toricNo}
+              data-testid="toric-branch-no"
               className={clsx(
                 'min-h-[112px] rounded-lg border p-3 text-xs',
-                !hasToricNeed && !hasToricUnknown
+                toricNo
                   ? 'border-success/50 bg-success-soft'
                   : 'border-border bg-surface-muted text-text-muted',
               )}
@@ -893,12 +1054,12 @@ export default function ProtocolDecisionFlow({ data }: { data: IntakeAnalysis })
               <span
                 className={clsx(
                   'flex items-center gap-1 font-bold',
-                  !hasToricNeed && !hasToricUnknown ? 'text-success' : 'text-text-secondary',
+                  toricNo ? 'text-success' : 'text-text-secondary',
                 )}
               >
-                {!hasToricNeed && !hasToricUnknown && <Check size={13} />}
+                {toricNo && <Check size={13} />}
                 Não
-                {!hasToricNeed && !hasToricUnknown && ' · rota escolhida'}
+                {toricNo && ' · rota escolhida'}
               </span>
 
               <strong className="mt-2 block">
@@ -949,12 +1110,7 @@ export default function ProtocolDecisionFlow({ data }: { data: IntakeAnalysis })
             <p className="mb-0 mt-2 text-sm leading-relaxed text-text-primary">TKC não lido em pelo menos um olho: o rastreio de ceratocone (regra 2.1) não pôde ser concluído. Conduta pendente até conferir a tela do Pentacam; nenhuma LIO é indicada automaticamente.</p>
           </div>
         )}
-        {tkcStatus === 'classified' && (
-          <div className="mx-auto mt-6 max-w-[760px] rounded-xl border border-warning/50 bg-warning-soft p-5" role="status">
-            <span className="text-xs font-bold tracking-[0.12em] text-warning">REGRA 2.1</span>
-            <p className="mb-0 mt-2 text-sm leading-relaxed text-text-primary">Regra 2.1: TKC classificado — cascata encerrada; encaminhamento a especialista em córnea (avaliação para anel intraestromal). Nenhuma LIO é indicada automaticamente.</p>
-          </div>
-        )}
+        {decision.state === 'keratoconus' && <Rule21Path decision={decision} />}
 </>
         )}
       </div>
@@ -980,14 +1136,14 @@ export default function ProtocolDecisionFlow({ data }: { data: IntakeAnalysis })
               )}
               {evaluated.certainty && (
                 <span className="mt-1 block text-[11px] font-bold uppercase tracking-[0.08em] text-text-secondary">
-                  {evaluated.certainty === 'pendente' ? 'Conduta pendente' : evaluated.certainty === 'condicional' ? 'Conduta condicional' : 'Conduta definitiva pelo protocolo'}
+                  {decision.state === 'keratoconus' ? 'Conduta final do protocolo · Encaminhamento' : evaluated.certainty === 'pendente' ? 'Conduta pendente' : evaluated.certainty === 'condicional' ? 'Conduta condicional' : 'Conduta definitiva pelo protocolo'}
                 </span>
               )}
               {evaluated.review && (
                 <span className="mt-1 block text-xs font-bold text-warning" data-testid={`revisar-${eye}`}>{evaluated.review}</span>
               )}
-              {/* Flow B draws these steps as the tree above */}
-              {evaluated.steps.length > 0 && flow !== 'B' && (
+              {/* Flows A and B draw these steps as the tree above */}
+              {evaluated.steps.length > 0 && flow === 'C' && (
                 <ol className="mb-0 mt-2 grid list-none gap-1 p-0 text-xs leading-relaxed text-text-secondary" data-testid={`trilha-${eye}`}>
                   {evaluated.steps.map((step, index) => (
                     <li key={index}>

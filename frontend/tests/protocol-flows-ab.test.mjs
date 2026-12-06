@@ -164,3 +164,17 @@ test('Flow B tree trace: numbers behind each node, absent past the node where th
   const pending = evaluateProtocol(B({ refr: both({}) }), TODAY).eyes.OD.flowB
   assert.deepEqual(pending, { refraction: null, cornea: null, range: null })
 })
+
+test('rule 2.1 in Flow B (age 49, TKC "Poss." OS only): trigger exposed as printed, cascade closed for both eyes, no Flow B checkpoint evaluated', () => {
+  const d = evaluateProtocol(B({ birth: '1977-06-01', tkc: { OD: null, OS: 'Poss.' }, dash: ['OD'] }))
+  assert.equal(d.age, 49)
+  assert.equal(d.flow, 'B')
+  assert.equal(d.state, 'keratoconus')
+  assert.deepEqual(d.rule21, [{ eye: 'OS', tkc: 'Poss.' }])
+  for (const e of ['OD', 'OS']) {
+    assert.equal(d.eyes[e].conduta, K)
+    assert.equal(d.eyes[e].flowB, undefined)
+    assert.deepEqual(d.eyes[e].steps, [])
+  }
+  assert.deepEqual(evaluateProtocol(B()).rule21, [])
+})

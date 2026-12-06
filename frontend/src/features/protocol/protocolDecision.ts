@@ -111,6 +111,8 @@ export interface ProtocolDecision {
   flow: ClinicalFlow | null
   state: DecisionState
   tkc: ReturnType<typeof keratoconusForAnalysis>
+  /** Rule 2.1 trigger: each eye whose TKC is classified, with the value as printed (empty when the rule did not fire) */
+  rule21: { eye: Eye; tkc: string }[]
   eyes: Record<Eye, EyeDecision>
   /** §8.1 bloco 3: the fixed orientation sentence is shown only when at least one eye has an indicated surgery */
   showOrientationSentence: boolean
@@ -567,6 +569,7 @@ export function evaluateProtocol(analysis: unknown, today: string = localToday()
   const { age, flow } = clinicalFlowForAnalysis(a)
   const tkc = keratoconusForAnalysis(a)
   const both = (make: () => EyeDecision) => ({ OD: make(), OS: make() })
+  let rule21: ProtocolDecision['rule21'] = []
   const result = (state: DecisionState, eyes: Record<Eye, EyeDecision>): ProtocolDecision => {
     for (const eye of ['OD', 'OS'] as const) {
       const e = eyes[eye]
@@ -578,13 +581,14 @@ export function evaluateProtocol(analysis: unknown, today: string = localToday()
         e.review = `Dados decisivos do Pentacam deste olho com confiança “suspeita — revisar” (QI “${qi}”).`
       }
     }
-    return { age, flow, state, tkc, eyes, showOrientationSentence: state === 'evaluated' && Object.values(eyes).some((e) => e.conduta !== null && !NON_SURGICAL.has(e.conduta)) }
+    return { age, flow, state, tkc, rule21, eyes, showOrientationSentence: state === 'evaluated' && Object.values(eyes).some((e) => e.conduta !== null && !NON_SURGICAL.has(e.conduta)) }
   }
 
   if (flow === 'out_of_scope') return result('out_of_scope', both(() => blankEye(CONDUTA.outOfScope, 'yellow')))
   if (tkc.status === 'classified') {
     const tkcText = (eye: Eye) => String(fieldValue(pentacamEye(a, eye), 'pentacam_corneal_tomography', 'tkc') ?? '').trim()
     const affected = (['OD', 'OS'] as const).filter((eye) => tkc.eyes[eye] === 'classified')
+    rule21 = affected.map((eye) => ({ eye, tkc: tkcText(eye) }))
     const staging = affected.map((eye) => `${tkcText(eye)} no olho ${eye}`).join('; ')
     const obs = [{ type: 'encaminhamento_ceratocone', text: `Encaminhamento a especialista em córnea — avaliação para implante de anel intraestromal, com ou sem combinação com outra técnica cirúrgica. TKC: ${staging}.` }]
     if (affected.length === 1) {
