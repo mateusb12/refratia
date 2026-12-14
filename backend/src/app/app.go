@@ -13,6 +13,7 @@ import (
 	"refratia/backend/src/features/intake/benchmark"
 	"refratia/backend/src/features/intake/progressTracking"
 	"refratia/backend/src/features/persistence/cases"
+	"refratia/backend/src/features/persistence/dropzone"
 	"refratia/backend/src/features/persistence/exams"
 	"refratia/backend/src/features/persistence/patient"
 	"refratia/backend/src/shared/config"
@@ -36,6 +37,7 @@ func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config, 
 	examHandler := exams.Handler{Database: db, Storage: store, WriteToken: settings.WriteToken}
 	intakeHandler := intake.Handler{Database: db, Storage: store, OpenAI: settings.OpenAI, Claude: settings.Claude}
 	runs := progressTracking.Handler{Database: db, Storage: store, AppCommit: settings.AppCommit}
+	dropzoneHandler := dropzone.Handler{Storage: store, WriteToken: settings.WriteToken}
 
 	router := http.NewServeMux()
 	router.HandleFunc("/health", healthHandler)
@@ -46,6 +48,9 @@ func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config, 
 	router.HandleFunc("/api/exams", examHandler.ServeExams)
 	router.HandleFunc("/api/exams/upload-url", examHandler.ServeUploadURL)
 	router.HandleFunc("/api/exams/confirm", examHandler.ServeConfirm)
+	router.HandleFunc("/api/dropzone", dropzoneHandler.ServeList)
+	router.HandleFunc("/api/dropzone/upload-url", dropzoneHandler.ServeUploadURL)
+	router.HandleFunc("/api/dropzone/confirm", dropzoneHandler.ServeConfirm)
 	router.HandleFunc("/api/file-checkpoints/check", intakeHandler.CheckFileCheckpoints)
 	router.HandleFunc("/api/intakes/analyze", analyzeRoute(runs, intakeHandler.AnalyzeIntake))
 	router.HandleFunc("/api/intakes/engines", intakeHandler.ExtractionEngines)

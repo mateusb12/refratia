@@ -16,17 +16,12 @@ import type { SavedCase } from '../../shared/cases'
 import { examLabel, eyeLabel } from '../../shared/contracts/examCatalog'
 import { fileIcon } from '../../shared/fileIcon'
 import { formatFileSize } from '../../shared/format'
-import { UPLOAD_ACCEPT, UPLOAD_CONTENT_TYPES } from '../../shared/upload'
+import { UPLOAD_ACCEPT } from '../../shared/upload'
 import { Eyebrow } from '../../shared/ui'
+import { directUploadContentType } from './dropzone'
+import DropzoneInbox from './DropzoneInbox'
 import { groupSavedExams } from './savedExamsGrouping'
 import type { SavedExam } from './savedExamsGrouping'
-
-function directUploadContentType(file: File) {
-  if (file.type) return file.type
-
-  const extension = file.name.split('.').pop()?.toLowerCase()
-  return UPLOAD_CONTENT_TYPES[extension ?? ''] ?? 'application/octet-stream'
-}
 
 interface SavedExamRowProps {
   item: SavedExam
@@ -206,7 +201,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
       }, 'Não foi possível preparar o upload.')
       if (!result.uploadUrl) throw new Error('Não foi possível preparar o upload.')
 
-      setUploadMessage('Enviando diretamente para o Tigris…')
+      setUploadMessage('Enviando diretamente para o Garage…')
 
       const upload = await fetch(result.uploadUrl, {
         method: 'PUT',
@@ -217,7 +212,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
 
       if (!upload.ok) {
         throw new Error(
-          `Tigris recusou o upload (${upload.status}).`,
+          `Garage recusou o upload (${upload.status}).`,
         )
       }
 
@@ -227,7 +222,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
         body: JSON.stringify({ caseId: uploadCaseId, path: result.path, filename: file.name, contentType, size: file.size }),
       }, 'O arquivo foi enviado, mas seus metadados não foram salvos.')
 
-      setUploadMessage('Arquivo salvo no Tigris.')
+      setUploadMessage('Arquivo salvo no Garage.')
 
       await loadExams()
     } catch (examUploadError) {
@@ -243,7 +238,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
 
   async function deleteExam(item: SavedExam) {
     const confirmed = window.confirm(
-      `Excluir permanentemente ${item.filename} do Tigris?`,
+      `Excluir permanentemente ${item.filename} do Garage?`,
     )
 
     if (!confirmed) return
@@ -356,7 +351,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <Eyebrow>
-            STORAGE · TIGRIS
+            STORAGE · GARAGE
           </Eyebrow>
 
           <h2 className="mb-0 mt-1 font-display text-xl">
@@ -374,6 +369,8 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
             : `${exams.length} arquivo(s)`}
         </span>
       </div>
+
+      <DropzoneInbox />
 
       <div className="mt-5 flex flex-wrap items-end gap-3 rounded-xl border border-primary-border bg-primary-soft/30 p-4">
         <label className="min-w-[260px] flex-1">
@@ -494,7 +491,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
 
       {loading ? (
         <p className="mt-5 text-sm text-text-secondary">
-          Consultando Tigris…
+          Consultando Garage…
         </p>
       ) : filteredExams.length === 0 ? (
         <div className="mt-5 rounded-xl border border-border bg-surface-muted p-8 text-center">
