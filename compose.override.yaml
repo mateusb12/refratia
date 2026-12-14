@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       HOME: /home/mateus
-      CONTABO_POSTGRES_CONTAINER: ${CONTABO_POSTGRES_CONTAINER:-bxui9zxeulehv0d9ekmpnhbo}
+      CONTABO_POSTGRES_CONTAINER: ${CONTABO_POSTGRES_CONTAINER:-58ab00c33a5f}
     volumes:
       - ${HOME}/.ssh:/home/mateus/.ssh:ro
     ports:
@@ -21,8 +21,8 @@ services:
         chmod 700 /tmp/ssh
         chmod 600 /tmp/ssh/config /tmp/ssh/known_hosts /tmp/ssh/* 2>/dev/null || true
         REMOTE_IP="$$(ssh -F /tmp/ssh/config -o UserKnownHostsFile=/tmp/ssh/known_hosts \
-          -o BatchMode=yes -o ConnectTimeout=10 contabo \
-          "docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' '$${CONTABO_POSTGRES_CONTAINER:-bxui9zxeulehv0d9ekmpnhbo}'")"
+          -o BatchMode=yes -o ConnectTimeout=10 rkm \
+          "docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' '$${CONTABO_POSTGRES_CONTAINER:-58ab00c33a5f}'")"
         test -n "$${REMOTE_IP}"
         exec ssh -F /tmp/ssh/config -o UserKnownHostsFile=/tmp/ssh/known_hosts \
           -o ExitOnForwardFailure=yes \
@@ -30,7 +30,7 @@ services:
           -o ServerAliveCountMax=3 \
           -N \
           -L "0.0.0.0:15432:$${REMOTE_IP}:5432" \
-          contabo
+          rkm
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "15432"]
       interval: 5s
