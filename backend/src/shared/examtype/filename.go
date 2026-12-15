@@ -9,6 +9,7 @@ import (
 
 var (
 	canonicalTimestampPattern = regexp.MustCompile(`^\d{8}_\d{4,6}$`)
+	legacyPentacamPattern     = regexp.MustCompile(`(?i)^.+_(OD|OS|OE)_\d{8}_\d{6}$`)
 	filenameExamPattern       = examAliasPattern()
 	filenameEyePattern        = regexp.MustCompile(`(?i)(^|[[:space:]_-])(OD|OE|OS|AO)([[:space:]_-]|$)`)
 	labelSeparators           = regexp.MustCompile(`[_[:space:]]+`)
@@ -49,7 +50,16 @@ func FromFilename(
 		}
 	}
 
+	// Legacy Pentacam exports omit the exam label and end in
+	// "_<EYE>_DDMMYYYY_HHMMSS".
 	stem := strings.TrimSuffix(filename, filepath.Ext(filename))
+	if legacyPentacamPattern.MatchString(stem) {
+		match := legacyPentacamPattern.FindStringSubmatch(stem)
+		if eye, ok := NormalizeEye(match[1]); ok {
+			return Pentacam, eye, true
+		}
+	}
+
 	examMatch := filenameExamPattern.FindStringSubmatch(stem)
 	if examMatch == nil {
 		return "", "", false

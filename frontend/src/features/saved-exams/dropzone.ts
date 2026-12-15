@@ -13,10 +13,21 @@ export function patientNameFromFilename(name: string): string {
   const base = name.trim().split(/[\\/]/).pop() ?? ''
   const stem = base.includes('.') ? base.slice(0, base.lastIndexOf('.')) : base
   const parts = stem.split('__')
-  if (parts.length < 4) return ''
-  return parts
-    .slice(2, -1)
-    .join(' ')
+  if (parts.length >= 4) {
+    return parts
+      .slice(2, -1)
+      .join(' ')
+      .replace(/_/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLocaleUpperCase('pt-BR')
+  }
+
+  // Legacy Pentacam exports use "PATIENT_OD_DDMMYYYY_HHMMSS" and have
+  // inconsistent underscores inside the patient name.
+  const legacyPentacam = stem.match(/^(.+)_(OD|OS|OE)_(\d{8})_(\d{6})$/i)
+  if (!legacyPentacam) return ''
+  return legacyPentacam[1]
     .replace(/_/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()

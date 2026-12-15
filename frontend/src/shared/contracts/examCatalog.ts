@@ -45,6 +45,9 @@ export const eyeLabel = (eye: string) => (eye === 'OS' ? 'OE' : eye)
 
 // Mirrors backend classification.CanonicalClassificationFromFilename; tests/filename-vectors.json is run by both.
 const CANONICAL_TIMESTAMP = /^\d{8}_\d{4,6}$/
+// Legacy Pentacam exports omit the exam label and put the eye before a
+// DDMMYYYY_HHMMSS timestamp (for example: PATIENT_OD_07122026_170928.pdf).
+const LEGACY_PENTACAM_SUFFIX = /_(OD|OS|OE)_(\d{8})_(\d{6})$/i
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const FILENAME_EXAM = new RegExp(
   `(^|[\\s_-])(${examTypes
@@ -72,6 +75,14 @@ export function classifyFilename(name: string): { examType: ExamKey; eye: Eye } 
     const exam = examByLabel(parts[0])
     const eye = exam?.forcedEye ?? normalizeEye(parts[1])
     if (exam && eye) return { examType: exam.key, eye }
+  }
+
+  // These older exports contain no exam label, so their dated eye suffix is
+  // the signal that identifies them as Pentacam files.
+  const legacyPentacam = stem.match(LEGACY_PENTACAM_SUFFIX)
+  if (legacyPentacam) {
+    const eye = normalizeEye(legacyPentacam[1])
+    if (eye) return { examType: 'pentacam_corneal_tomography', eye }
   }
 
   const label = stem.match(FILENAME_EXAM)?.[2]
