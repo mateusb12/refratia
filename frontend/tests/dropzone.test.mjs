@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { patientNameFromFilename, summarizeDrop } from '../src/features/saved-exams/dropzone.ts'
+import { missingExams, patientNameFromFilename, summarizeDrop } from '../src/features/saved-exams/dropzone.ts'
 
 const file = (name) => new File([''], name)
 
@@ -48,4 +48,17 @@ test('summarizeDrop keeps the first of same-named files and reports the others a
   const summary = summarizeDrop([file('A.pdf'), file('A.pdf')])
   assert.equal(summary.items.length, 1)
   assert.deepEqual(summary.duplicates, ['A.pdf'])
+})
+
+test('missingExams lists the required exams per eye; AO covers both and other exams do not count', () => {
+  const missing = missingExams([
+    { examType: 'refractometry', eye: 'AO' },
+    { examType: 'pentacam_corneal_tomography', eye: 'OD' },
+    { examType: 'specular_microscopy', eye: 'AO' },
+  ])
+  assert.deepEqual(missing, [
+    { examType: 'pentacam_corneal_tomography', eye: 'OS' },
+    { examType: 'iol_calculation', eye: 'OD' },
+    { examType: 'iol_calculation', eye: 'OS' },
+  ])
 })

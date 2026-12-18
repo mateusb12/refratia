@@ -83,7 +83,7 @@ export default function DocumentThumbnail({ file, sha256, previewUrl }: { file: 
     return () => { live = false; setTimeout(() => release(entry, sha256)) }
   }, [file, isPdf, sha256])
 
-  const box = 'grid h-[140px] w-full place-items-center overflow-hidden rounded-md border border-border bg-white p-1'
+  const box = 'grid h-[140px] w-full grid-rows-[minmax(0,1fr)] place-items-center overflow-hidden rounded-md border border-border bg-white p-1'
   if (file.type.startsWith('image/')) return <span className={box}><img alt="" className="h-full w-full object-contain" src={previewUrl} /></span>
   const url = state.sha256 === sha256 ? state.url : undefined
   if (isPdf && url) return <span className={box}><img alt="" className="h-full w-full object-contain" src={url} /></span>

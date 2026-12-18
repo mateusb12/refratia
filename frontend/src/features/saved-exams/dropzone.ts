@@ -1,5 +1,7 @@
 import { classifyFilename } from '../../shared/contracts/examCatalog.ts'
+import type { ExamKey } from '../../shared/contracts/examCatalog.ts'
 import { UPLOAD_CONTENT_TYPES } from '../../shared/upload.ts'
+import { REQUIRED_EXAMS } from '../intake/examProtocol.ts'
 
 export function directUploadContentType(file: { name: string; type: string }) {
   if (file.type) return file.type
@@ -41,6 +43,16 @@ export interface DropItem {
   eye: string
 }
 
+/** An empty name counts as a distinct value: a blank among named files is a conflict too. */
+export const hasNameConflict = (items: DropItem[]) =>
+  new Set(items.map((item) => patientNameFromFilename(item.filename))).size > 1
+
+/** The analysis' required exams the batch lacks, one per eye; an AO file covers both eyes. */
+export const missingExams = (items: Pick<DropItem, 'examType' | 'eye'>[]): { examType: ExamKey; eye: 'OD' | 'OS' }[] =>
+  REQUIRED_EXAMS.flatMap((examType) => (['OD', 'OS'] as const)
+    .filter((eye) => !items.some((item) => item.examType === examType && (item.eye === eye || item.eye === 'AO')))
+    .map((eye) => ({ examType, eye })))
+
 export function summarizeDrop(files: File[]) {
   const items: DropItem[] = []
   const ignored: string[] = []
@@ -69,6 +81,5 @@ export function summarizeDrop(files: File[]) {
   }
   const [patientName = ''] = [...counts].sort((left, right) => right[1] - left[1])[0] ?? []
 
-  // An empty name counts as a distinct value: a blank among named files is a conflict too.
-  return { items, ignored, duplicates, patientName, nameConflict: new Set(names).size > 1 }
+  return { items, ignored, duplicates, patientName, nameConflict: hasNameConflict(items) }
 }

@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight, Inbox, Upload, UserRound } from 'lucide-react'
+import { ChevronDown, ChevronRight, Inbox, UploadCloud, UserRound } from 'lucide-react'
 import { request, writeAuthHeaders } from '../../shared/api'
-import { examLabel, eyeLabel } from '../../shared/contracts/examCatalog'
+import { examLabel, examShortLabel, eyeLabel } from '../../shared/contracts/examCatalog'
 import { fileIcon } from '../../shared/fileIcon'
 import { formatFileSize } from '../../shared/format'
-import { UPLOAD_ACCEPT } from '../../shared/upload'
-import { directUploadContentType, summarizeDrop } from './dropzone'
+import { MAX_UPLOAD_MB, UPLOAD_ACCEPT } from '../../shared/upload'
+import { directUploadContentType, hasNameConflict, missingExams, summarizeDrop } from './dropzone'
 import type { DropItem } from './dropzone'
+import MissingExamCard from './MissingExamCard'
+import PendingFileCard from './PendingFileCard'
 
 interface DropzoneFile {
   filename: string
@@ -25,11 +27,15 @@ interface DropzoneBatch {
 }
 
 interface PendingDrop {
+  id: number
   items: DropItem[]
   ignored: string[]
   duplicates: string[]
   nameConflict: boolean
 }
+
+// Keep the same preference as the analysis identity phase.
+const NAMED_EXAMS = ['iol_calculation', 'pentacam_corneal_tomography']
 
 const PREPARE_ERROR = 'Não foi possível preparar o upload.'
 
@@ -37,6 +43,8 @@ export default function DropzoneInbox() {
   const [dragging, setDragging] = useState(false)
   const [pending, setPending] = useState<PendingDrop | null>(null)
   const [patientDraft, setPatientDraft] = useState('')
+  const [readingName, setReadingName] = useState(false)
+  const [nameError, setNameError] = useState('')
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState('')
   const [message, setMessage] = useState('')
@@ -59,6 +67,43 @@ export default function DropzoneInbox() {
     void loadBatches()
   }, [])
 
+  const namedItems = NAMED_EXAMS.flatMap((exam) => pending?.items.filter((item) => item.examType === exam) ?? [])
+  const nameKey = pending && namedItems.length > 0 ? JSON.stringify([pending.id, namedItems.map((item) => [item.filename, item.examType])]) : ''
+
+  useEffect(() => {
+    setNameError('')
+    if (!nameKey || patientDraft.trim()) return
+    const controller = new AbortController()
+    const { signal } = controller
+    async function readName() {
+      setReadingName(true)
+      let failure = ''
+      for (const item of namedItems) {
+        const body = new FormData()
+        body.append('files', item.file)
+        body.append('examType', item.examType)
+        try {
+          const { fullName } = await request<{ fullName: string }>('/api/intakes/patient-name', { method: 'POST', body, signal }, 'Falha na leitura local do nome')
+          if (signal.aborted) return
+          setPatientDraft(fullName)
+          setReadingName(false)
+          return
+        } catch (error) {
+          if (signal.aborted) return
+          failure = error instanceof Error ? error.message : 'falha na leitura'
+        }
+      }
+      setNameError(`Não foi possível ler o nome por OCR (${failure}). Preencha o nome do paciente.`)
+      setReadingName(false)
+    }
+    void readName()
+    return () => {
+      controller.abort()
+      setReadingName(false)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nameKey])
+
   function receiveFiles(fileList: FileList) {
     const summary = summarizeDrop(Array.from(fileList))
     setMessage('')
@@ -67,8 +112,14 @@ export default function DropzoneInbox() {
       setMessage('Nenhum arquivo compatível foi encontrado.')
       return
     }
-    setPending(summary)
+    setPending({ ...summary, id: Date.now() })
     setPatientDraft(summary.patientName)
+  }
+
+  function updateItems(items: DropItem[]) {
+    setPending((current) => current && items.length > 0
+      ? { ...current, items, nameConflict: hasNameConflict(items) }
+      : null)
   }
 
   async function saveBatch() {
@@ -142,6 +193,7 @@ export default function DropzoneInbox() {
     })
   }
 
+  const missing = pending ? missingExams(pending.items) : []
   const patientReady = patientDraft.trim() !== ''
 
   return (
@@ -163,12 +215,15 @@ export default function DropzoneInbox() {
           if (!busy) receiveFiles(event.dataTransfer.files)
         }}
       >
-        <Upload className="text-primary" size={22} />
+        <UploadCloud className="text-primary" size={30} />
         <span className="text-sm font-bold text-text-primary">
           Arraste os exames de um paciente aqui (ou clique para escolher)
         </span>
         <span className="text-xs text-text-muted">
           Os arquivos são guardados sem análise. Use o campo abaixo para exames de casos existentes.
+        </span>
+        <span className="text-xs text-text-muted">
+          PDF, DOC, DOCX, XLS, XLSX, JPG e PNG · até {MAX_UPLOAD_MB} MB por arquivo
         </span>
 
         <input
@@ -186,21 +241,37 @@ export default function DropzoneInbox() {
 
       {pending && (
         <div className="mt-4 rounded-xl border border-primary-border bg-surface p-4">
-          <strong className="block text-sm">
-            Salvar {pending.items.length} arquivo(s) em {patientDraft.trim() || '…'}?
-          </strong>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <strong className="text-sm">
+              Salvar {pending.items.length} arquivo(s) em {patientDraft.trim() || '…'}?
+            </strong>
+            {missing.length > 0 && (
+              <span
+                className="rounded-full bg-warning-soft px-2.5 py-1 text-xs font-bold text-warning"
+                title={missing.map(({ examType, eye }) => `${examShortLabel(examType)} ${eyeLabel(eye)}`).join(', ')}
+              >
+                {missing.length === 1 ? 'Falta 1 exame obrigatório' : `Faltam ${missing.length} exames obrigatórios`}
+              </span>
+            )}
+          </div>
 
           <label className="mt-3 block">
             <span className="mb-1.5 block text-xs font-bold text-text-muted">PACIENTE</span>
-            <input
-              aria-label="Nome do paciente"
-              className="w-full rounded-xl border border-border bg-surface px-3 py-2.5 text-sm text-text-primary"
-              disabled={busy}
-              onChange={(event) => setPatientDraft(event.target.value)}
-              type="text"
-              value={patientDraft}
-            />
+            {readingName ? (
+              <div aria-busy="true" aria-label="Lendo o nome por OCR local" className="h-[42px] animate-pulse rounded-xl border border-border bg-surface-muted" />
+            ) : (
+              <input
+                aria-label="Nome do paciente"
+                className="w-full rounded-xl border border-border bg-surface px-3 py-2.5 text-sm text-text-primary"
+                disabled={busy}
+                onChange={(event) => setPatientDraft(event.target.value)}
+                type="text"
+                value={patientDraft}
+              />
+            )}
           </label>
+          {readingName && <p className="mb-0 mt-1.5 text-xs text-text-secondary" role="status">Lendo o nome do paciente no exame…</p>}
+          {nameError && !patientReady && <p className="mb-0 mt-1.5 text-xs font-semibold text-warning" role="status">{nameError}</p>}
 
           {pending.nameConflict && (
             <p className="mb-0 mt-3 rounded-lg border border-warning/30 bg-warning-soft p-3 text-xs font-semibold text-warning">
@@ -220,13 +291,18 @@ export default function DropzoneInbox() {
             </p>
           )}
 
-          <ul className="mb-0 mt-3 space-y-1 pl-0 text-xs text-text-secondary">
-            {pending.items.map((item, index) => (
-              <li className="flex flex-wrap gap-2 font-mono" key={`${index}-${item.filename}`}>
-                <span className="min-w-0 truncate">{item.filename}</span>
-                <span>{item.examType ? examLabel(item.examType) : 'Não identificado'}</span>
-                <span>{item.eye ? eyeLabel(item.eye) : '—'}</span>
-              </li>
+          <ul className="mb-0 mt-4 grid gap-3 pl-0 sm:grid-cols-2 xl:grid-cols-3">
+            {pending.items.map((item) => (
+              <PendingFileCard
+                disabled={busy}
+                item={item}
+                key={item.filename}
+                onChange={(change) => updateItems(pending.items.map((other) => (other === item ? { ...other, ...change } : other)))}
+                onRemove={() => updateItems(pending.items.filter((other) => other !== item))}
+              />
+            ))}
+            {missing.map(({ examType, eye }) => (
+              <MissingExamCard examType={examType} eye={eye} key={`missing-${examType}-${eye}`} />
             ))}
           </ul>
 
