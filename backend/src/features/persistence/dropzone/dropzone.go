@@ -1,5 +1,5 @@
-// Package dropzone is the inbox for raw exam files dropped in bulk for one
-// patient. The files are stored untouched under their own prefix, next to a
+// Package dropzone holds the raw exam files of one patient saved before the
+// analysis, until the case is confirmed. The files are stored untouched under their own prefix, next to a
 // batch.json that lists them: no OCR, no analysis, no case or exam rows.
 package dropzone
 
@@ -210,7 +210,68 @@ func (handler Handler) ServeConfirm(responseWriter http.ResponseWriter, request 
 	httpresponse.WriteJSON(responseWriter, http.StatusOK, batch)
 }
 
+// deleteBatch removes one batch: its record first, so a partial failure never
+// leaves a listed batch without files.
+func (handler Handler) deleteBatch(responseWriter http.ResponseWriter, request *http.Request) {
+	if !httpresponse.RequireWriteToken(responseWriter, request, handler.WriteToken) {
+		return
+	}
+	batchID := request.URL.Query().Get("batchId")
+	if !ValidBatchID(batchID) {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "lote inválido")
+		return
+	}
+	ctx := request.Context()
+	keys := []string{}
+	for object, listError := range handler.Storage.ListAll(ctx, BatchPrefix(batchID)) {
+		if listError != nil {
+			httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível listar o lote")
+			return
+		}
+		if key := aws.ToString(object.Key); IsBatchObject(batchID, key) {
+			keys = append(keys, key)
+		}
+	}
+	if deleteError := handler.Storage.Delete(ctx, BatchPrefix(batchID)+BatchFile); deleteError != nil && !fileStorage.IsNotFound(deleteError) {
+		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível excluir o lote")
+		return
+	}
+	handler.Storage.Cleanup(ctx, keys)
+	responseWriter.WriteHeader(http.StatusNoContent)
+}
+
+// ServeDownload returns one file of a batch, so the page can reopen it for
+// analysis without depending on the storage's CORS rules.
+func (handler Handler) ServeDownload(responseWriter http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	batchID, path := request.URL.Query().Get("batchId"), request.URL.Query().Get("path")
+	if !ValidBatchID(batchID) || !IsBatchObject(batchID, path) {
+		httpresponse.WriteError(responseWriter, http.StatusBadRequest, "arquivo inválido")
+		return
+	}
+	data, readError := handler.Storage.ReadBytes(request.Context(), path, upload.MaxFileSize)
+	if fileStorage.IsNotFound(readError) {
+		httpresponse.WriteError(responseWriter, http.StatusNotFound, "arquivo não encontrado")
+		return
+	}
+	if readError != nil {
+		httpresponse.WriteError(responseWriter, http.StatusBadGateway, "não foi possível ler o arquivo")
+		return
+	}
+	responseWriter.Header().Set("Content-Type", "application/octet-stream")
+	responseWriter.Header().Set("Content-Disposition", "attachment")
+	_, _ = responseWriter.Write(data)
+}
+
+// ServeList answers GET (every batch, newest first) and DELETE ?batchId=.
 func (handler Handler) ServeList(responseWriter http.ResponseWriter, request *http.Request) {
+	if request.Method == http.MethodDelete {
+		handler.deleteBatch(responseWriter, request)
+		return
+	}
 	if request.Method != http.MethodGet {
 		responseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
+import { commonPatientName, isSupportedFile, missingExams } from './examBatch'
 import { completeElsewhere } from './examProtocol'
+import { deleteBatch, downloadBatchFile, storeBatch, type SavedBatch, type StoredBatch } from './savedBatches'
 import { API_URL, ApiError, isNdjson, readJson, readNdjson, request } from '../../shared/api'
 import type { SavedCase } from '../../shared/cases'
 import { classifyFilename } from '../../shared/contracts/examCatalog'
@@ -18,6 +20,9 @@ import { calculateFileSHA256, inspectIntakeFileCheckpoints, type IntakeFile } fr
 import { createInitialIntakeFileProgress, type IntakeFileProgressState, updateIntakeFileProgress } from './intakeProgress'
 
 const ACTIVE_RUN_KEY = 'refratia.activeIntakeRun'
+
+// Exams whose printed patient name the local OCR reads, in order of preference.
+const NAMED_EXAMS = ['iol_calculation', 'pentacam_corneal_tomography']
 
 export type ExtractionEngine = 'ocr' | 'claude'
 
@@ -88,6 +93,13 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
   const [identityLocked, setIdentityLocked] = useState(false)
   const [identityStatus, setIdentityStatus] = useState<'idle' | 'reading' | 'read' | 'failed'>('idle')
   const [identityError, setIdentityError] = useState('')
+  // The exams are saved (a batch in storage) before any analysis; savedKey is the content last saved.
+  const storedBatch = useRef<StoredBatch>({ id: '', paths: {} })
+  const [savedKey, setSavedKey] = useState('')
+  const [saving, setSaving] = useState('')
+  const [patientName, setPatientName] = useState('')
+  const [readingName, setReadingName] = useState(false)
+  const [nameError, setNameError] = useState('')
   const identityTyped = identity.fullName.trim() !== '' || identity.birthDate !== ''
   const identityComplete = !identityTyped || (identity.fullName.trim() !== '' && /^\d{4}-\d{2}-\d{2}$/.test(identity.birthDate))
 
@@ -99,6 +111,10 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     : suggestedClassification(inspections[sha256], (exam) => completeElsewhere(firm, sha256, exam))]))
   const completeClassifications = Object.values(classifications).filter(isComplete)
   const classificationComplete = files.length > 0 && completeClassifications.length === files.length
+  const missing = missingExams(completeClassifications)
+  const batchKey = JSON.stringify([patientName.trim(), files.map(({ sha256 }) => classifications[sha256])])
+  const examsSaved = files.length > 0 && savedKey === batchKey
+  const nameKey = NAMED_EXAMS.flatMap((exam) => files.filter(({ sha256 }) => classifications[sha256].examType === exam).map(({ sha256 }) => `${sha256}:${exam}`)).join(',')
   // String key: the server re-sends identical classifications after inspecting the PDFs; that must not restart the OCR or the checkpoint lookup.
   const classificationsKey = JSON.stringify(completeClassifications)
   // The identity read only needs the EyeSuite files; waiting for every file left it idle while any other was unclassified.
@@ -149,6 +165,42 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     })
     return () => controller.abort()
   }, [files])
+
+  // Reads the patient name on the exams by local OCR, stopping at the first one found.
+  useEffect(() => {
+    setNameError('')
+    if (!nameKey || patientName.trim() || !API_URL) return
+    const controller = new AbortController()
+    const { signal } = controller
+    async function readName() {
+      setReadingName(true)
+      let failure = ''
+      for (const [sha256, examType] of nameKey.split(',').map((entry) => entry.split(':'))) {
+        const body = new FormData()
+        body.append('files', files.find((item) => item.sha256 === sha256)!.file)
+        body.append('examType', examType)
+        try {
+          const { fullName } = await request<{ fullName: string }>('/api/intakes/patient-name', { method: 'POST', body, signal }, 'Falha na leitura local do nome')
+          if (signal.aborted) return
+          setPatientName(fullName)
+          setReadingName(false)
+          return
+        } catch (error) {
+          if (signal.aborted) return
+          failure = error instanceof Error ? error.message : 'falha na leitura'
+        }
+      }
+      setNameError(`Não foi possível ler o nome por OCR (${failure}). Preencha o nome do paciente.`)
+      setReadingName(false)
+    }
+    void readName()
+    return () => {
+      controller.abort()
+      setReadingName(false)
+    }
+    // Only a change of the named exams restarts the read, never the typing in the name field.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nameKey])
 
   useEffect(() => {
     if (engine !== 'claude' || !claudeStatus?.available || biometryKey === '[]' || !API_URL) return
@@ -303,6 +355,70 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     }
   }
 
+  /** Saves the complete batch; false (with a message) when it could not. */
+  async function saveExams(): Promise<boolean> {
+    if (examsSaved) return true
+    if (saving) return false
+    if (!classificationComplete || missing.length > 0 || !patientName.trim()) {
+      setMessage('Envie todos os exames obrigatórios, com tipo, olho e nome do paciente, antes de salvar.')
+      return false
+    }
+    setMessage('')
+    setSaving('Salvando…')
+    try {
+      await storeBatch(storedBatch.current, patientName.trim(), files, classifications, setSaving)
+      setSavedKey(batchKey)
+      return true
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Não foi possível salvar os exames.')
+      return false
+    } finally {
+      setSaving('')
+    }
+  }
+
+  function forgetBatch() {
+    storedBatch.current = { id: '', paths: {} }
+    setSavedKey('')
+  }
+
+  /** Reopens saved exams at step 2, replacing the current files. */
+  async function openBatch(batch: SavedBatch) {
+    if (busy || saving) {
+      setMessage('Aguarde a operação em andamento terminar antes de abrir outros exames.')
+      return
+    }
+    if (files.length > 0 && !examsSaved && !window.confirm('Há arquivos ainda não salvos nesta análise. Descartar e abrir os exames salvos?')) return
+    void deleteDraft()
+    resetIntake()
+    setMessage('')
+    setSaving('Abrindo exames…')
+    try {
+      const opened: IntakeFile[] = []
+      const chosen: Record<string, IntakeClassification> = {}
+      const paths: Record<string, string> = {}
+      for (const entry of batch.files) {
+        const file = await downloadBatchFile(batch.batchId, entry)
+        const sha256 = await calculateFileSHA256(file)
+        if (paths[sha256]) continue
+        const previewUrl = URL.createObjectURL(file)
+        previewUrls.current.push(previewUrl)
+        paths[sha256] = entry.path
+        opened.push({ file, sha256, previewUrl })
+        if (entry.examType && entry.eye) chosen[sha256] = { sha256, examType: entry.examType, eye: entry.eye }
+      }
+      storedBatch.current = { id: batch.batchId, paths }
+      setChosenClassifications(chosen)
+      setPatientName(batch.patientName)
+      setFiles(opened)
+      goToStep('documents')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Não foi possível abrir os exames salvos.')
+    } finally {
+      setSaving('')
+    }
+  }
+
   async function analyze() {
     if (!files.length) return
 
@@ -322,6 +438,9 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
       setMessage('Claude Vision: preencha nome e data de nascimento juntos, ou deixe ambos vazios para leitura local do EyeSuite.')
       return
     }
+
+    // A file or classification changed after step 2 is saved again before the analysis.
+    if (!await saveExams()) return
 
     startProgress('upload', 'Enviando documentos', 1, createInitialIntakeFileProgress(files.map(({ file }) => file.name)))
 
@@ -412,12 +531,19 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
 
   /** New files replace the analysed draft; byte-identical files (same sha256) are added once. */
   async function selectFiles(selected: File[]) {
+    const ignored = selected.filter((file) => !isSupportedFile(file.name)).map((file) => file.name)
+    selected = selected.filter((file) => isSupportedFile(file.name))
+    setMessage(ignored.length ? `Formato não aceito, arquivo(s) ignorado(s): ${ignored.join(', ')}` : '')
+    if (!selected.length) return
     void deleteDraft()
     setPreview(null)
-    setMessage('')
-    if (selected.length > 0) goToStep('documents')
-    setChosenClassifications({})
+    goToStep('documents')
     setAnonymizationPreview(null)
+    // No current files: this is another batch, so it must not touch the one saved before.
+    if (!files.length) {
+      forgetBatch()
+      setPatientName(commonPatientName(selected.map((file) => file.name)))
+    }
     const added: IntakeFile[] = []
     // Sequential on purpose: one large ArrayBuffer in memory at a time.
     for (const file of selected) {
@@ -451,6 +577,23 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     setReviewPreviews({})
     setPreview(null)
     setAnonymizationPreview(null)
+    forgetBatch()
+    setPatientName('')
+    // The next patient must never inherit this identity.
+    setIdentityState({ fullName: '', birthDate: '' })
+    setIdentityLocked(false)
+    setIdentityStatus('idle')
+    setIdentityError('')
+    setIdentityReview(null)
+  }
+
+  /** Leaves the current analysis; saved exams stay in storage. False when the operator gives up leaving. */
+  function leave() {
+    if ((preview || (files.length > 0 && !examsSaved)) && !window.confirm('Sair desta análise? O que ainda não foi salvo será descartado.')) return false
+    void deleteDraft()
+    resetIntake()
+    setMessage('')
+    return true
   }
 
   async function confirm(identityDecision?: IdentityDecision) {
@@ -464,6 +607,8 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
         body: JSON.stringify({ intakeId: preview.intakeId, identityDecision }),
       }, 'Falha ao salvar o caso')
       setIdentityReview(null)
+      // The case now holds its own copy of the files. Best-effort: a leftover batch can be deleted in Exames salvos.
+      if (storedBatch.current.id) void deleteBatch(storedBatch.current.id).catch((error: unknown) => console.warn('Lote salvo não removido.', error))
       onCaseConfirmed({ caseId: result.caseId, patientName: preview.analysis.patient?.full_name || 'Paciente não identificado', analysisKey: result.analysisKey })
       resetIntake()
     } catch (error) {
@@ -489,6 +634,16 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
     inspectionError,
     classifications,
     classificationComplete,
+    missing,
+    examsSaved,
+    saving,
+    patientName,
+    readingName,
+    nameError,
+    setPatientName,
+    saveExams,
+    openBatch,
+    leave,
     reviewPreviews,
     preview,
     busy,

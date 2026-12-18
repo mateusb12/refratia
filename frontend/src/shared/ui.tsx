@@ -43,3 +43,18 @@ export function InformationNotice({ children }: { children: ReactNode }) {
     </div>
   )
 }
+
+/** Placeholder rows while a list loads. */
+export function ListSkeleton({ label }: { label: string }) {
+  return (
+    <div aria-label={label} className="mt-3 space-y-2" role="status">
+      {[0, 1, 2].map((row) => (
+        <div className="flex animate-pulse items-center gap-3 rounded-xl border border-border bg-surface px-4 py-3" key={row}>
+          <span className="h-5 w-5 flex-none rounded-full bg-border" />
+          <span className="h-4 w-1/3 rounded bg-border" />
+          <span className="ml-auto h-6 w-28 rounded-full bg-border" />
+        </div>
+      ))}
+    </div>
+  )
+}

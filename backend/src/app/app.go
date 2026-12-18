@@ -49,6 +49,7 @@ func Routes(db *gorm.DB, store *fileStorage.Repository, settings config.Config, 
 	router.HandleFunc("/api/exams/upload-url", examHandler.ServeUploadURL)
 	router.HandleFunc("/api/exams/confirm", examHandler.ServeConfirm)
 	router.HandleFunc("/api/dropzone", dropzoneHandler.ServeList)
+	router.HandleFunc("/api/dropzone/download", dropzoneHandler.ServeDownload)
 	router.HandleFunc("/api/dropzone/upload-url", dropzoneHandler.ServeUploadURL)
 	router.HandleFunc("/api/dropzone/confirm", dropzoneHandler.ServeConfirm)
 	router.HandleFunc("/api/file-checkpoints/check", intakeHandler.CheckFileCheckpoints)

@@ -3,6 +3,7 @@ import clsx from 'clsx'
 import { Activity, Moon, Sun, UserRound } from 'lucide-react'
 import BenchmarkOcrPage from '../features/benchmark/BenchmarkOcrPage'
 import NewAnalysisPage from '../features/intake/NewAnalysisPage'
+import type { SavedBatch } from '../features/intake/savedBatches'
 import ProtocolPage from '../features/protocol/ProtocolPage'
 import ReportsPage from '../features/reports/ReportsPage'
 import RoadmapPage from '../features/roadmap/RoadmapPage'
@@ -101,6 +102,7 @@ export default function App() {
   const route = useRoute()
   const caseList = useCaseList()
   const { section, reportId } = route
+  const [batchToOpen, setBatchToOpen] = useState<SavedBatch | null>(null)
 
   return (
     <div className="grid min-h-screen grid-cols-[264px_minmax(0,1fr)] max-[820px]:grid-cols-1">
@@ -142,6 +144,8 @@ export default function App() {
           <NewAnalysisPage
             visible={section.id === 'intake'}
             cases={caseList.cases}
+            casesLoading={caseList.loading}
+            batchToOpen={batchToOpen}
             onCaseConfirmed={(newCase) => {
               caseList.add(newCase)
               route.goTo('reports')
@@ -169,7 +173,15 @@ export default function App() {
               onOpen={route.openReport}
             />
           )}
-          {section.id === 'saved-exams' && <SavedExamsPage cases={caseList.cases} />}
+          {section.id === 'saved-exams' && (
+            <SavedExamsPage
+              cases={caseList.cases}
+              onAnalyze={(batch) => {
+                setBatchToOpen({ ...batch })
+                route.goTo('intake')
+              }}
+            />
+          )}
           {section.id === 'protocol' && <ProtocolPage />}
           {section.id === 'settings' && (
             <section className="mt-5 rounded-2xl border border-border bg-surface p-6 shadow-sm">

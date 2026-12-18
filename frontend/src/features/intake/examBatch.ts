@@ -1,0 +1,57 @@
+import type { ExamKey } from '../../shared/contracts/examCatalog.ts'
+import { UPLOAD_CONTENT_TYPES } from '../../shared/upload.ts'
+import { REQUIRED_EXAMS } from './examProtocol.ts'
+
+export function directUploadContentType(file: { name: string; type: string }) {
+  if (file.type) return file.type
+
+  const extension = file.name.split('.').pop()?.toLowerCase()
+  return UPLOAD_CONTENT_TYPES[extension ?? ''] ?? 'application/octet-stream'
+}
+
+/** The patient in a canonical LABEL__EYE__NOME__DATA name ("_" is a space); '' when the name has no such segment. */
+export function patientNameFromFilename(name: string): string {
+  const base = name.trim().split(/[\\/]/).pop() ?? ''
+  const stem = base.includes('.') ? base.slice(0, base.lastIndexOf('.')) : base
+  const parts = stem.split('__')
+  if (parts.length >= 4) {
+    return parts
+      .slice(2, -1)
+      .join(' ')
+      .replace(/_/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLocaleUpperCase('pt-BR')
+  }
+
+  // Legacy Pentacam exports use "PATIENT_OD_DDMMYYYY_HHMMSS" and have
+  // inconsistent underscores inside the patient name.
+  const legacyPentacam = stem.match(/^(.+)_(OD|OS|OE)_(\d{8})_(\d{6})$/i)
+  if (!legacyPentacam) return ''
+  return legacyPentacam[1]
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLocaleUpperCase('pt-BR')
+}
+
+/** An empty name counts as a distinct value: a blank among named files is a conflict too. */
+export const hasNameConflict = (filenames: string[]) => new Set(filenames.map(patientNameFromFilename)).size > 1
+
+/** The most frequent patient name among the filenames; '' when none carries one. */
+export function commonPatientName(filenames: string[]): string {
+  const counts = new Map<string, number>()
+  for (const name of filenames.map(patientNameFromFilename)) {
+    if (name) counts.set(name, (counts.get(name) ?? 0) + 1)
+  }
+  return [...counts].sort((left, right) => right[1] - left[1])[0]?.[0] ?? ''
+}
+
+export const isSupportedFile = (name: string) =>
+  Object.hasOwn(UPLOAD_CONTENT_TYPES, name.split('.').pop()?.toLowerCase() ?? '')
+
+/** The required exams the batch lacks, one per eye; an AO file covers both eyes. */
+export const missingExams = (items: { examType: string; eye: string }[]): { examType: ExamKey; eye: 'OD' | 'OS' }[] =>
+  REQUIRED_EXAMS.flatMap((examType) => (['OD', 'OS'] as const)
+    .filter((eye) => !items.some((item) => item.examType === examType && (item.eye === eye || item.eye === 'AO')))
+    .map((eye) => ({ examType, eye })))

@@ -1,16 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
-import { Check, Database, ScanText, Sparkles, UploadCloud } from 'lucide-react'
-import { formatCaseSavedTime, type SavedCase } from '../../shared/cases'
-import { classifyFilename } from '../../shared/contracts/examCatalog'
+import { ArrowLeft, Check, ScanText, Sparkles, UploadCloud } from 'lucide-react'
+import type { SavedCase } from '../../shared/cases'
+import { examShortLabel, eyeLabel } from '../../shared/contracts/examCatalog'
 import type { ClaudeAnonymizationPreview } from '../../shared/contracts/patient-analysis'
 import { Eyebrow, PrimaryButton, StatusBadge } from '../../shared/ui'
-import ExamProtocolChecklist from './ExamProtocolChecklist'
-import { hasCompleteOpticalBiometry } from './examProtocol'
+import ExamBatchStep from './ExamBatchStep'
+import WaitingExams from '../saved-exams/WaitingExams'
+import IntakeChoice, { type IntakeChoiceId } from './IntakeChoice'
 import IntakeCheckpointPreflight from './IntakeCheckpointPreflight'
 import IntakeFileClassification from './IntakeFileClassification'
 import IntakeProcessingProgress from './IntakeProcessingProgress'
 import { IntakeAnalysisSummary, IntakeDocumentsDebug, PatientChangePreview } from './IntakePreview'
+import ProcessedCases from './ProcessedCases'
+import type { SavedBatch } from './savedBatches'
 import { intakeSteps, isStepAfter, type IntakeStep, useIntakeWorkflow } from './useIntakeWorkflow'
 import { formatDateLong } from '../../shared/date'
 import { formatFileSize } from '../../shared/format'
@@ -20,7 +23,7 @@ import { MAX_UPLOAD_MB, UPLOAD_ACCEPT } from '../../shared/upload'
 
 const stepText: Record<IntakeStep, { title: string; description: string }> = {
   upload: { title: 'Enviar exames', description: 'Carregar o caso' },
-  documents: { title: 'Conferir documentos', description: 'Exames recebidos' },
+  documents: { title: 'Conferir e salvar', description: 'Exames obrigatórios' },
   classify: { title: 'Conferir dados', description: 'Tipo e olho dos arquivos' },
   anonymize: { title: 'Conferir anonimização', description: 'Documentos protegidos' },
   analyze: { title: 'Analisar arquivos', description: 'Processamento e OCR' },
@@ -74,16 +77,33 @@ function ClaudeAnonymizationReview({ preview, busy, onConfirm }: { preview: Clau
 export default function NewAnalysisPage({
   visible,
   cases,
+  casesLoading,
+  batchToOpen,
   onCaseConfirmed,
   onOpenCase,
 }: {
   visible: boolean
   cases: SavedCase[]
+  casesLoading: boolean
+  /** Saved exams picked in Exames salvos; each pick is a new object. */
+  batchToOpen: SavedBatch | null
   onCaseConfirmed: (newCase: SavedCase) => void
   onOpenCase: (caseId: string) => void
 }) {
-  const intake = useIntakeWorkflow(onCaseConfirmed)
+  const [choice, setChoice] = useState<IntakeChoiceId | null>(null)
+  const intake = useIntakeWorkflow((newCase) => {
+    setChoice(null)
+    onCaseConfirmed(newCase)
+  })
   const [backendReady, setBackendReady] = useState(!API_URL)
+  const openedBatch = useRef<SavedBatch | null>(null)
+  const { openBatch } = intake
+
+  useEffect(() => {
+    if (!batchToOpen || openedBatch.current === batchToOpen) return
+    openedBatch.current = batchToOpen
+    void openBatch(batchToOpen)
+  }, [batchToOpen, openBatch])
 
   useEffect(() => {
     if (!API_URL) return
@@ -109,6 +129,7 @@ export default function NewAnalysisPage({
     checkpointBusy, checkpointError, checkpointStates, classificationComplete, processFiles, forceReprocess,
     progress, liveAnalysis, completedFiles, fileProgress, elapsed, reviewPreviews,
     identity, identityComplete, identityLocked, identityStatus, identityError,
+    missing, examsSaved, saving, patientName, readingName, saveExams,
     goToStep, selectFiles, analyze, abort, confirm, setEngine, setIdentity, unlockIdentity,
   } = intake
   const claudeSelected = engine === 'claude'
@@ -123,9 +144,12 @@ export default function NewAnalysisPage({
       : files.length > 0 ? intake.step : 'upload'
   const beforeClassify = isStepAfter('classify', workflowStep)
   const pastClassify = isStepAfter(workflowStep, 'classify')
-  const maxStep: IntakeStep = claudeSelected
-    ? preview ? 'analyze' : anonymizationPreview ? 'anonymize' : 'classify'
-    : isStepAfter(intake.step, 'classify') || busy || preview ? 'analyze' : files.length > 0 ? 'classify' : 'upload'
+  // Nothing past step 2 opens before the complete exams are saved.
+  const maxStep: IntakeStep = preview || busy ? 'analyze'
+    : files.length === 0 ? 'upload'
+    : !examsSaved ? 'documents'
+    : claudeSelected ? anonymizationPreview ? 'anonymize' : 'classify'
+    : isStepAfter(intake.step, 'classify') ? 'analyze' : 'classify'
   const workflowStatus = preview
     ? 'Análise concluída'
     : claudeSelected && anonymizationPreview
@@ -135,21 +159,23 @@ export default function NewAnalysisPage({
         ? 'Analisando arquivos'
         : beforeClassify ? 'Confira os documentos' : 'Confira os dados'
       : 'Envie os exames'
+  // Work in progress (also opened from Exames salvos or reconnected after a reload) goes straight to the steps.
+  const showSteps = choice === 'new' || files.length > 0 || preview !== null || busy || saving !== ''
   const rawFiles = files.map(({ file }) => file)
-  // The filename signal counts too: the operator's classification may still be incomplete.
-  const opticalBiometryComplete = hasCompleteOpticalBiometry(Object.values(intake.classifications))
-    || hasCompleteOpticalBiometry(rawFiles.map((file) => classifyFilename(file.name)))
+  const canAddFiles = backendReady && !busy && !saving
+  const missingText = `Falta enviar: ${missing.map(({ examType, eye }) => `${examShortLabel(examType)} ${eyeLabel(eye)}`).join(', ')}.`
 
   // First thing keeping "Analisar arquivos" disabled; shown as the button's tooltip.
   const blockedReason = !backendReady
     ? 'Aguarde o módulo de OCR terminar de inicializar.'
-    : beforeClassify
-    ? !opticalBiometryComplete ? 'Biometria óptica (EyeSuite) obrigatória: envie AO ou os arquivos OD e OS.' : ''
-    : busy ? ''
+    : busy || saving ? ''
     : intake.inspectionLoading ? 'Aguarde a leitura dos arquivos terminar.'
-    : checkpointBusy ? 'Aguarde a verificação do histórico dos arquivos.'
     : !classificationComplete ? 'Confirme o tipo e o olho de todos os arquivos.'
-    : !opticalBiometryComplete ? 'Biometria óptica (EyeSuite) obrigatória: envie AO ou os arquivos OD e OS.'
+    : missing.length > 0 ? missingText
+    : readingName ? 'Aguarde a leitura do nome do paciente.'
+    : !patientName.trim() ? 'Preencha o nome do paciente.'
+    : beforeClassify ? ''
+    : checkpointBusy ? 'Aguarde a verificação do histórico dos arquivos.'
     : claudeSelected && !claudeStatus?.available ? `Claude Vision indisponível: ${claudeStatus?.reason ?? 'verificando configuração do backend'}.`
     : claudeSelected && identityStatus === 'reading' ? 'Aguarde a leitura local da identidade no EyeSuite.'
     : claudeSelected && !identityComplete ? 'Preencha nome e data de nascimento juntos, ou deixe ambos vazios.'
@@ -164,14 +190,28 @@ export default function NewAnalysisPage({
 
   return (
             <div className={visible ? undefined : 'hidden'}>
-              <section className="mt-5 rounded-2xl border border-primary-border bg-primary-soft/30 p-6 shadow-sm max-[580px]:p-4">
+              {(showSteps || choice) && !busy && !saving && (
+                <button
+                  className="mt-5 flex items-center gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-sm font-bold text-text-secondary hover:border-primary hover:text-primary"
+                  onClick={() => { if (intake.leave()) setChoice(null) }}
+                  type="button"
+                >
+                  <ArrowLeft size={16} /> Voltar ao início
+                </button>
+              )}
+              {!showSteps && !choice && <IntakeChoice onChoose={setChoice} />}
+              {/* Mounted only while on screen, so the list is fresh each time. */}
+              {!showSteps && choice === 'pending' && visible && <WaitingExams onAnalyze={(batch) => void openBatch(batch)} showEmpty />}
+              {!showSteps && choice === 'pending' && <ProcessedCases cases={cases} loading={casesLoading} onOpen={onOpenCase} />}
+              {!showSteps && message && <p className="mb-0 mt-3 whitespace-pre-wrap rounded-lg border border-danger/30 bg-danger-soft p-3 text-sm font-semibold text-danger" role="alert">{message}</p>}
+              {showSteps && <section className="mt-5 rounded-2xl border border-primary-border bg-primary-soft/30 p-6 shadow-sm max-[580px]:p-4">
                 <Eyebrow>{!beforeClassify ? 'CONFERIR DADOS' : 'IMPORTAR EXAMES'}</Eyebrow>
                 <h2 className="mb-0 mt-1 font-display text-xl">
                   {!beforeClassify ? 'Confirme os dados dos arquivos' : 'Envie os arquivos do paciente'}
                 </h2>
                 {beforeClassify && (
                   <p className="mb-0 mt-1.5 text-sm leading-relaxed text-text-secondary">
-                    Após a análise, o sistema identifica o paciente e mostra exatamente o que será criado, adicionado ou alterado antes da confirmação.
+                    Primeiro os exames são salvos; a análise só começa depois, com todos os obrigatórios enviados.
                   </p>
                 )}
                 <div className="mt-5 rounded-xl border border-border bg-surface/60 p-4">
@@ -193,11 +233,11 @@ export default function NewAnalysisPage({
                   />
                 </div>
                 {beforeClassify && <label
-                  className={clsx('mt-5 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-primary/40 bg-surface p-8 text-center max-[580px]:p-6', backendReady ? 'cursor-pointer hover:border-primary' : 'cursor-not-allowed opacity-60')}
+                  className={clsx('mt-5 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-primary/40 bg-surface p-8 text-center max-[580px]:p-6', canAddFiles ? 'cursor-pointer hover:border-primary' : 'cursor-not-allowed opacity-60')}
                   onDragOver={(event) => event.preventDefault()}
                   onDrop={(event) => {
                     event.preventDefault()
-                    if (backendReady) void selectFiles(Array.from(event.dataTransfer.files))
+                    if (canAddFiles) void selectFiles(Array.from(event.dataTransfer.files))
                   }}
                 >
                   <UploadCloud className="text-primary" size={30} />
@@ -208,11 +248,15 @@ export default function NewAnalysisPage({
                     accept={UPLOAD_ACCEPT}
                     className="sr-only"
                     multiple
-                    disabled={!backendReady}
-                    onChange={(event) => { void selectFiles(Array.from(event.target.files ?? [])) }}
+                    disabled={!canAddFiles}
+                    onChange={(event) => {
+                      void selectFiles(Array.from(event.target.files ?? []))
+                      event.target.value = ''
+                    }}
                     type="file"
                   />
                 </label>}
+                {saving && files.length === 0 && <p className="mb-0 mt-3 text-sm font-semibold text-text-secondary" role="status">{saving}</p>}
                 {files.length > 0 && (
                   <div className="mt-4 rounded-xl border border-border bg-surface p-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -231,15 +275,17 @@ export default function NewAnalysisPage({
                         )}
 
                         {!pastClassify && <Tooltip text={blockedReason}><PrimaryButton
-                          disabled={busy || blockedReason !== ''}
+                          disabled={busy || saving !== '' || blockedReason !== ''}
                           onClick={() => {
-                            if (beforeClassify) goToStep('classify')
+                            if (beforeClassify) void saveExams().then((saved) => { if (saved) goToStep('classify') })
                             else if (claudeSelected && anonymizationPreview) goToStep('anonymize')
                             else void analyze()
                           }}
                         >
-                          {beforeClassify
-                            ? 'Próxima etapa'
+                          {saving
+                            ? saving
+                            : beforeClassify
+                            ? examsSaved ? 'Próxima etapa' : 'Salvar exames e continuar'
                             : busy
                             ? 'Analisando…'
                             : intake.inspectionLoading
@@ -344,15 +390,16 @@ export default function NewAnalysisPage({
                       )}
                     </fieldset>
                     )}
-                    {beforeClassify && <ExamProtocolChecklist classifications={intake.classifications} files={files} />}
+                    {beforeClassify && <ExamBatchStep intake={intake} />}
 
-                    {!pastClassify && !opticalBiometryComplete && (
+                    {!pastClassify && missing.length > 0 && (
                       <p className="mb-0 mt-3 rounded-lg border border-danger/30 bg-danger-soft p-3 text-sm font-semibold text-danger" role="alert">
-                        A análise está bloqueada: a biometria óptica (EyeSuite) é obrigatória. Envie um arquivo AO ou os arquivos OD e OS para liberar a próxima etapa.
+                        {missingText} Sem os exames obrigatórios não é possível salvar nem analisar.
                       </p>
                     )}
 
                     {workflowStep === 'classify' && <>
+                    <fieldset className="m-0 min-w-0 border-0 p-0" disabled={busy || saving !== ''}>
                     <IntakeFileClassification
                       classifications={intake.classifications}
                       error={intake.inspectionError}
@@ -362,6 +409,7 @@ export default function NewAnalysisPage({
                       onClassify={intake.setClassification}
                       onRemove={intake.removeFile}
                     />
+                    </fieldset>
 
                     {!classificationComplete && (
                       <p className="mb-0 mt-3 text-xs text-warning">
@@ -541,37 +589,7 @@ export default function NewAnalysisPage({
                   </div>
                 )}
                 {message && <p aria-live="assertive" className="mb-0 mt-3 whitespace-pre-wrap rounded-lg border border-danger/30 bg-danger-soft p-3 text-sm font-semibold text-danger">{message}</p>}
-              </section>
-              <section className="mt-5 rounded-2xl border border-border bg-surface p-6 shadow-sm max-[580px]:p-4">
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <Eyebrow>FLUXO DA ANÁLISE</Eyebrow>
-                    <h2 className="mb-0 mt-1 font-display text-xl">Escolha um caso para revisar</h2>
-                  </div>
-                  <StatusBadge tone="neutral">Aguardando caso</StatusBadge>
-                </div>
-                <div className="mt-5 grid gap-4">
-                  {cases.map((item) => (
-                    <button
-                      className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center rounded-xl border border-border-strong bg-surface-muted p-[18px] text-left hover:border-primary hover:bg-primary-soft/80"
-                      key={item.caseId}
-                      onClick={() => onOpenCase(item.caseId)}
-                      type="button"
-                    >
-                      <span className="grid h-[45px] w-[45px] place-items-center rounded-xl bg-success-soft text-success">
-                        <Database size={22} />
-                      </span>
-                      <span className="mx-3.5 min-w-0">
-                        <strong className="block truncate text-sm">{item.patientName}</strong>
-                        <small className="mt-1 block text-xs leading-relaxed text-text-muted">
-                          Caso salvo · {formatCaseSavedTime(item.caseId) ?? item.caseId}
-                        </small>
-                      </span>
-                      <StatusBadge tone="success">Abrir relatório</StatusBadge>
-                    </button>
-                  ))}
-                </div>
-              </section>
+              </section>}
             </div>
 )
 }

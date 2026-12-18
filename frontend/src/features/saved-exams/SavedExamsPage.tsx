@@ -18,10 +18,11 @@ import { fileIcon } from '../../shared/fileIcon'
 import { formatFileSize } from '../../shared/format'
 import { UPLOAD_ACCEPT } from '../../shared/upload'
 import { Eyebrow } from '../../shared/ui'
-import { directUploadContentType } from './dropzone'
-import DropzoneInbox from './DropzoneInbox'
+import { directUploadContentType } from '../intake/examBatch'
+import type { SavedBatch } from '../intake/savedBatches'
 import { groupSavedExams } from './savedExamsGrouping'
 import type { SavedExam } from './savedExamsGrouping'
+import WaitingExams from './WaitingExams'
 
 interface SavedExamRowProps {
   item: SavedExam
@@ -145,7 +146,7 @@ function readViewMode(): ViewMode {
   }
 }
 
-export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
+export default function SavedExamsPage({ cases, onAnalyze }: { cases: SavedCase[]; onAnalyze: (batch: SavedBatch) => void }) {
   const [exams, setExams] = useState<SavedExam[]>([])
   const [loading, setLoading] = useState(false)
   const [storageError, setStorageError] = useState('')
@@ -370,7 +371,7 @@ export default function SavedExamsPage({ cases }: { cases: SavedCase[] }) {
         </span>
       </div>
 
-      <DropzoneInbox />
+      <WaitingExams onAnalyze={onAnalyze} />
 
       <div className="mt-5 flex flex-wrap items-end gap-3 rounded-xl border border-primary-border bg-primary-soft/30 p-4">
         <label className="min-w-[260px] flex-1">

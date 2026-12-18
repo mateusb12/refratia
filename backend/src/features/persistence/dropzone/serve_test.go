@@ -250,3 +250,42 @@ func TestConfirmRejectsDuplicateFilenameOrPathBeforeStorage(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadAndDeleteTouchOnlyTheirBatch(t *testing.T) {
+	handler, store := newHandler()
+	batchID, otherID := NewBatchID(time.Now()), NewBatchID(time.Now())
+	pathA, pathB := seedUploads(store, batchID)
+	otherPath, _ := seedUploads(store, otherID)
+	putBatch(t, store, Batch{BatchID: batchID, PatientName: "PACIENTE TESTE"})
+
+	download := func(path string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		handler.ServeDownload(recorder, authed(http.MethodGet, "/api/dropzone/download?batchId="+batchID+"&path="+path, ""))
+		return recorder
+	}
+	if got := download(pathA); got.Code != http.StatusOK || got.Body.String() != "%PDF-1.4" {
+		t.Fatalf("download: %d %q", got.Code, got.Body)
+	}
+	if got := download(otherPath); got.Code != http.StatusBadRequest {
+		t.Fatalf("download from another batch: %d", got.Code)
+	}
+
+	anonymous := httptest.NewRecorder()
+	handler.ServeList(anonymous, httptest.NewRequest(http.MethodDelete, "/api/dropzone?batchId="+batchID, nil))
+	if _, kept := store.Object(pathA); anonymous.Code != http.StatusUnauthorized || !kept {
+		t.Fatalf("delete without token: %d, kept %v", anonymous.Code, kept)
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeList(recorder, authed(http.MethodDelete, "/api/dropzone?batchId="+batchID, ""))
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("delete: %d %s", recorder.Code, recorder.Body)
+	}
+	for _, key := range []string{pathA, pathB, BatchPrefix(batchID) + BatchFile} {
+		if _, exists := store.Object(key); exists {
+			t.Fatalf("%s still stored", key)
+		}
+	}
+	if _, exists := store.Object(otherPath); !exists {
+		t.Fatal("another batch was deleted")
+	}
+}

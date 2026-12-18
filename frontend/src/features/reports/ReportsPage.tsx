@@ -98,7 +98,7 @@ export default function ReportsPage({
                 <strong className="block truncate text-sm">{item.patientName}</strong>
                 <StatusBadge tone="success">NOVO</StatusBadge>
               </span>
-              <small className="text-xs text-text-muted">Caso salvo · {formatCaseSavedTime(item.caseId) ?? item.caseId}</small>
+              <small className="text-xs text-text-muted">{formatCaseSavedTime(item.caseId) ?? item.caseId}</small>
             </span>
             <StatusBadge tone="success">Relatório: Gerado</StatusBadge>
             <StatusBadge tone="success">Revisão: Pendente</StatusBadge>
