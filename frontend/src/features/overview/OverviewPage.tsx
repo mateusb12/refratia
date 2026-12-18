@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import clsx from 'clsx'
-import { AlertTriangle, Ban, ChevronRight, Download, FileQuestion, FileSearch, Plus, Trash2 } from 'lucide-react'
+import { AlertTriangle, ChevronRight, Download, FileSearch, Plus, Trash2 } from 'lucide-react'
 import { API_URL, request, writeAuthHeaders } from '../../shared/api'
 import { formatCaseSavedTime, loadCaseAnalysis, type SavedCase } from '../../shared/cases'
 import { examLabel, eyeLabel } from '../../shared/contracts/examCatalog'
@@ -319,9 +319,9 @@ export default function OverviewPage({ cases, casesLoading, casesFailed, onNewAn
     <>
       <dl className="m-0 grid grid-cols-4 gap-4 max-[1280px]:grid-cols-2 max-[580px]:grid-cols-1">
         <Stat icon={picture('pendente.png')} label="Aguardando análise" value={waiting} />
-        <Stat icon={<FileQuestion className="text-warning" size={52} />} label="Dado pendente" value={countOf('pending')} />
-        <Stat icon={picture('eye.png')} label="Com indicação" value={countOf('indicated')} />
-        <Stat icon={<Ban className="text-text-muted" size={52} />} label="Sem indicação" value={countOf('not_indicated')} />
+        <Stat icon={picture('dado-pendente.png')} label="Dado pendente" value={countOf('pending')} />
+        <Stat icon={picture('com-indicacao.png')} label="Com indicação" value={countOf('indicated')} />
+        <Stat icon={picture('sem-indicacao.png')} label="Sem indicação" value={countOf('not_indicated')} />
       </dl>
 
       <WaitingExams onAnalyze={onAnalyze} onCount={setWaiting} />
