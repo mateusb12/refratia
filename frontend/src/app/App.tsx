@@ -4,12 +4,12 @@ import { Activity, Moon, Sun, UserRound } from 'lucide-react'
 import BenchmarkOcrPage from '../features/benchmark/BenchmarkOcrPage'
 import NewAnalysisPage from '../features/intake/NewAnalysisPage'
 import type { SavedBatch } from '../features/intake/savedBatches'
+import OverviewPage from '../features/overview/OverviewPage'
 import ProtocolPage from '../features/protocol/ProtocolPage'
-import ReportsPage from '../features/reports/ReportsPage'
+import ReportPage from '../features/reports/ReportPage'
 import RoadmapPage from '../features/roadmap/RoadmapPage'
-import SavedExamsPage from '../features/saved-exams/SavedExamsPage'
 import { useCaseList } from '../shared/cases'
-import { Eyebrow, PrimaryButton } from '../shared/ui'
+import { Eyebrow } from '../shared/ui'
 import { sections, useRoute, type Section } from './routes'
 
 type Theme = 'light' | 'dark'
@@ -112,7 +112,7 @@ export default function App() {
         {!headerHidden && <header className="sticky top-0 z-50 flex min-h-[90px] items-center justify-between gap-6 border-b border-border bg-surface px-[clamp(16px,4vw,56px)] py-5 shadow-sm">
           <div>
             <Eyebrow>{section.id === 'protocol' ? 'DOCUMENTO CLÍNICO' : 'PROTOCOLO DEMONSTRATIVO'}</Eyebrow>
-            <h1 className="mb-0 mt-1 font-display text-2xl tracking-[-0.035em]">{section.label}</h1>
+            <h1 className="mb-0 mt-1 font-display text-2xl tracking-[-0.035em]">{reportId ? 'Relatório' : section.label}</h1>
           </div>
           <div className="flex items-center gap-3">
             <button
@@ -148,37 +148,30 @@ export default function App() {
             batchToOpen={batchToOpen}
             onCaseConfirmed={(newCase) => {
               caseList.add(newCase)
-              route.goTo('reports')
+              route.goTo('overview')
             }}
             onOpenCase={route.openReport}
           />
-          {section.id === 'overview' && (
-            <section className="flex items-center justify-between gap-5 rounded-2xl border border-border bg-surface p-6 shadow-sm max-[580px]:flex-col max-[580px]:items-stretch">
-              <div>
-                <Eyebrow>RESUMO OPERACIONAL</Eyebrow>
-                <h2 className="mb-0 mt-1 font-display text-xl">Fluxo demonstrativo pronto para revisão</h2>
-              </div>
-              <PrimaryButton onClick={() => route.goTo('intake')}>Nova análise</PrimaryButton>
-            </section>
-          )}
-          {section.id === 'reports' && (
-            <ReportsPage
+          {section.id === 'overview' && !reportId && (
+            <OverviewPage
               cases={caseList.cases}
-              reportId={reportId}
-              onBack={() => route.goTo('reports')}
-              onDeleted={(caseId) => {
-                caseList.remove(caseId)
-                route.goTo('reports')
-              }}
-              onOpen={route.openReport}
-            />
-          )}
-          {section.id === 'saved-exams' && (
-            <SavedExamsPage
-              cases={caseList.cases}
+              casesLoading={caseList.loading}
+              casesFailed={caseList.error !== ''}
+              onNewAnalysis={() => route.goTo('intake')}
               onAnalyze={(batch) => {
                 setBatchToOpen({ ...batch })
                 route.goTo('intake')
+              }}
+              onOpenReport={route.openReport}
+            />
+          )}
+          {reportId && (
+            <ReportPage
+              reportId={reportId}
+              onBack={() => route.goTo('overview')}
+              onDeleted={(caseId) => {
+                caseList.remove(caseId)
+                route.goTo('overview')
               }}
             />
           )}

@@ -1,10 +1,17 @@
 import { useEffect, useState } from 'react'
 import { API_URL, request } from './api'
+import type { IntakeAnalysis } from './contracts/patient-analysis'
 
 export interface SavedCase {
   caseId: string
   patientName: string
   analysisKey?: string
+}
+
+export async function loadCaseAnalysis(caseId: string) {
+  const result = await request<{ analysis?: IntakeAnalysis } | null>(`/api/cases/${encodeURIComponent(caseId)}`, undefined, 'Não foi possível carregar a análise deste caso')
+  if (!result?.analysis) throw new Error('Não foi possível carregar a análise deste caso.')
+  return result.analysis
 }
 
 const MONTHS = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']

@@ -7,6 +7,8 @@ const WRITE_TOKEN = (import.meta.env.VITE_CASE_DELETE_TOKEN ?? '').trim()
 
 export const writeAuthHeaders = (): Record<string, string> => (WRITE_TOKEN ? { Authorization: `Bearer ${WRITE_TOKEN}` } : {})
 
+const READ_TIMEOUT_MS = 30_000
+
 export class ApiError extends Error {
   status: number
   body: unknown
@@ -20,7 +22,14 @@ export class ApiError extends Error {
 
 /** JSON request to the backend; a non-2xx answer throws ApiError carrying the server's `error` text when it sent one. */
 export async function request<T>(path: string, init?: RequestInit, failure = 'Falha na comunicação com o servidor'): Promise<T> {
-  return readJson<T>(await fetch(`${API_URL}${path}`, init), failure)
+  // Reads give up instead of loading forever when the storage behind the backend is down; writes may be legitimately long.
+  const signal = init?.signal ?? (!init?.method || init.method === 'GET' ? AbortSignal.timeout(READ_TIMEOUT_MS) : undefined)
+  try {
+    return await readJson<T>(await fetch(`${API_URL}${path}`, { ...init, signal }), failure)
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'TimeoutError') throw new Error(`${failure}: o servidor demorou demais para responder. Tente recarregar a página.`)
+    throw error
+  }
 }
 
 export async function readJson<T>(response: Response, failure: string): Promise<T> {

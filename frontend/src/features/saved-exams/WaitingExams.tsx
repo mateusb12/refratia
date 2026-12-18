@@ -7,8 +7,9 @@ import { ListSkeleton } from '../../shared/ui'
 import { deleteBatch, listBatches, type SavedBatch } from '../intake/savedBatches'
 
 /** Exams saved by Nova análise whose case was not confirmed yet. */
-export default function WaitingExams({ onAnalyze, showEmpty = false }: {
+export default function WaitingExams({ onAnalyze, onCount, showEmpty = false }: {
   onAnalyze: (batch: SavedBatch) => void
+  onCount?: (count: number) => void
   /** Keeps the section on screen while loading and when nothing is waiting. */
   showEmpty?: boolean
 }) {
@@ -21,6 +22,10 @@ export default function WaitingExams({ onAnalyze, showEmpty = false }: {
       .then(setBatches)
       .catch((listError: unknown) => setError(listError instanceof Error ? listError.message : 'Não foi possível listar os exames aguardando análise.'))
   }, [])
+
+  useEffect(() => {
+    if (batches) onCount?.(batches.length)
+  }, [batches, onCount])
 
   async function remove(batch: SavedBatch) {
     if (!window.confirm(`Excluir permanentemente ${batch.files.length} arquivo(s) de ${batch.patientName}?`)) return

@@ -85,7 +85,7 @@ export default function NewAnalysisPage({
   visible: boolean
   cases: SavedCase[]
   casesLoading: boolean
-  /** Saved exams picked in Exames salvos; each pick is a new object. */
+  /** Saved exams picked in Visão geral; each pick is a new object. */
   batchToOpen: SavedBatch | null
   onCaseConfirmed: (newCase: SavedCase) => void
   onOpenCase: (caseId: string) => void
@@ -159,7 +159,7 @@ export default function NewAnalysisPage({
         ? 'Analisando arquivos'
         : beforeClassify ? 'Confira os documentos' : 'Confira os dados'
       : 'Envie os exames'
-  // Work in progress (also opened from Exames salvos or reconnected after a reload) goes straight to the steps.
+  // Work in progress (also opened from Visão geral or reconnected after a reload) goes straight to the steps.
   const showSteps = choice === 'new' || files.length > 0 || preview !== null || busy || saving !== ''
   const rawFiles = files.map(({ file }) => file)
   const canAddFiles = backendReady && !busy && !saving

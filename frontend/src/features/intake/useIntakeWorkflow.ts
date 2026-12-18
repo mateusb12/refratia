@@ -607,7 +607,7 @@ export function useIntakeWorkflow(onCaseConfirmed: (newCase: SavedCase) => void)
         body: JSON.stringify({ intakeId: preview.intakeId, identityDecision }),
       }, 'Falha ao salvar o caso')
       setIdentityReview(null)
-      // The case now holds its own copy of the files. Best-effort: a leftover batch can be deleted in Exames salvos.
+      // The case now holds its own copy of the files. Best-effort: a leftover batch can be deleted in Visão geral.
       if (storedBatch.current.id) void deleteBatch(storedBatch.current.id).catch((error: unknown) => console.warn('Lote salvo não removido.', error))
       onCaseConfirmed({ caseId: result.caseId, patientName: preview.analysis.patient?.full_name || 'Paciente não identificado', analysisKey: result.analysisKey })
       resetIntake()

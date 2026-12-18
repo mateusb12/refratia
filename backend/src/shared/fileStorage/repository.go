@@ -4,6 +4,7 @@ package fileStorage
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -134,8 +135,24 @@ func (repository *Repository) ReadJSON(ctx context.Context, key string, limit in
 	return DecodeJSON(raw, value)
 }
 
+// maxDecompressed caps the JSON a small gzip object may expand to; a longer
+// one is cut there and fails to decode.
+const maxDecompressed = 64 << 20
+
 // DecodeJSON unmarshals raw into value, wrapping ErrInvalidJSON on failure.
+// The 2026-12-09 storage migration left some objects gzipped without a
+// Content-Encoding header, so gzip is recognized by its magic bytes (never
+// valid JSON).
 func DecodeJSON(raw []byte, value any) error {
+	if bytes.HasPrefix(raw, []byte{0x1f, 0x8b}) {
+		reader, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidJSON, err)
+		}
+		if raw, err = io.ReadAll(io.LimitReader(reader, maxDecompressed)); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidJSON, err)
+		}
+	}
 	if err := json.Unmarshal(raw, value); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidJSON, err)
 	}

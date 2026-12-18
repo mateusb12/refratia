@@ -2,6 +2,7 @@ package fileStorage
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -98,5 +99,20 @@ func TestReadJSONSeparatesTooLargeFromInvalid(t *testing.T) {
 				t.Fatalf("%v must be corrupt", err)
 			}
 		})
+	}
+}
+
+func TestDecodeJSONReadsGzip(t *testing.T) {
+	var packed bytes.Buffer
+	writer := gzip.NewWriter(&packed)
+	writer.Write([]byte(`{"a":1}`))
+	writer.Close()
+
+	var value map[string]int
+	if err := DecodeJSON(packed.Bytes(), &value); err != nil || value["a"] != 1 {
+		t.Fatalf("value = %v, err = %v", value, err)
+	}
+	if err := DecodeJSON(packed.Bytes()[:packed.Len()/2], &value); !errors.Is(err, ErrInvalidJSON) {
+		t.Fatalf("truncated gzip: err = %v, want ErrInvalidJSON", err)
 	}
 }
